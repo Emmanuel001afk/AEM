@@ -31,6 +31,14 @@ public final class AemTransferControl {
     private static final Map<String, Owner> owners = new LinkedHashMap<>();
     private static final Map<String, String> pending = new LinkedHashMap<>();
 
+    /**
+     * Notifications already answered in this process. The UI deletes a finished
+     * row as soon as it is removed, so "is this row still alive?" cannot decide
+     * whether a tap was already handled; this can, and it keeps a double tap from
+     * cancelling a retry that happens to reuse the same id.
+     */
+    private static final Set<String> handled = new HashSet<>();
+
     private AemTransferControl() { }
 
     public static synchronized void register(String id, Owner owner) {
@@ -44,15 +52,30 @@ public final class AemTransferControl {
         if (owner == null || owners.get(id) == owner) owners.remove(id);
     }
 
-    /** Deliver an operation to the owner, or remember it for the next owner. */
-    public static synchronized void request(String id, String operation) {
-        if (id == null || id.isEmpty() || operation == null) return;
+    /**
+     * Deliver an operation to the owner, or remember it for the next owner. Returns
+     * true when this call is the one that handled the tap, so the caller knows
+     * whether it should still write the store.
+     */
+    public static synchronized boolean request(String id, String operation) {
+        if (id == null || id.isEmpty() || operation == null) return false;
+        String token = id + "|" + operation;
+        if (!handled.add(token)) return false;
         Owner owner = owners.get(id);
         if (owner == null) {
             pending.put(id, operation);
-            return;
+            return true;
         }
         deliver(owner, operation, id);
+        return true;
+    }
+
+    /** Forget the handled tokens for a row that has become active again. */
+    public static synchronized void reset(String id) {
+        if (id == null) return;
+        handled.remove(id + "|" + OP_CANCEL);
+        handled.remove(id + "|" + OP_PAUSE);
+        handled.remove(id + "|" + OP_RESUME);
     }
 
     /** True when something in this process is actively working on the row. */

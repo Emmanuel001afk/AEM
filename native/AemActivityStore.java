@@ -517,6 +517,9 @@ public final class AemActivityStore {
         incoming.cancelVia = "";
         incoming.origin = origin == null ? ORIGIN_APP : origin;
         incoming.updatedAt = Math.max(System.currentTimeMillis(), incoming.startedAt);
+        // A new attempt can carry the same id (a caller may reset the counter), so
+        // any "already answered" notification tap for it must be forgotten.
+        AemTransferControl.reset(incoming.id);
         Row existing = rows.get(incoming.id);
         Row stored;
         if (existing == null) {

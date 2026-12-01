@@ -14,7 +14,8 @@ import java.util.Map;
  * Run (CI does this on every Android build — see tests/native/README.md):
  *
  *   javac -d /tmp/aem-native $(find tests/native/stub -name '*.java') \
- *     native/AemActivityStore.java tests/native/AemActivityStoreTest.java
+ *     native/AemActivityStore.java native/AemTransferControl.java \
+ *     tests/native/AemActivityStoreTest.java
  *   java -cp /tmp/aem-native com.aem.store.AemActivityStoreTest
  */
 public final class AemActivityStoreTest {
@@ -31,6 +32,7 @@ public final class AemActivityStoreTest {
         rowsSurviveAndCanBeRemoved();
         finishedNotificationsAreDismissibleButKeepHistory();
         wordingSeparatesIncomingAndOutgoing();
+        aNotificationTapIsHandledOnce();
         if (!failures.isEmpty()) {
             System.out.println("FAILED " + failures.size() + " of " + (passed + failures.size()));
             for (String failure : failures) System.out.println("  - " + failure);
@@ -221,6 +223,18 @@ public final class AemActivityStoreTest {
         equal("Download paused", store.get("dl#1").title(), "a pause from the notification shows as paused");
         store.record(AemActivityStore.EVENT_CANCELLED, store.get("dl#1"), AemActivityStore.ORIGIN_NOTIFICATION);
         equal("Download cancelled", store.get("dl#1").title(), "a cancel from the notification shows as cancelled");
+    }
+
+    private static void aNotificationTapIsHandledOnce() throws Exception {
+        // A result notification offers only Dismiss, and goes away with its row, so
+        // "is the row still there?" cannot tell the receiver a tap was handled. The
+        // control channel remembers the tap instead.
+        String id = "double#1";
+        AemTransferControl.reset(id);
+        check(AemTransferControl.request(id, AemTransferControl.OP_CANCEL), "the first tap is handled");
+        check(!AemTransferControl.request(id, AemTransferControl.OP_CANCEL), "a second tap for the same row does nothing");
+        AemTransferControl.reset(id);
+        check(AemTransferControl.request(id, AemTransferControl.OP_CANCEL), "a retry that reuses the id can be cancelled again");
     }
 
     // ------------------------------------------------------------------ fake Android surface

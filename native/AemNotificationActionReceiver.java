@@ -27,8 +27,13 @@ public class AemNotificationActionReceiver extends BroadcastReceiver {
         if (AemNotificationController.ACTION_CANCEL.equals(action)) {
             AemActivityStore.Row before = store.get(id);
             // Nothing to cancel once the attempt has ended; leave the result row
-            // alone rather than rewriting history.
-            if (before == null || before.isTerminal()) return;
+            // alone rather than rewriting history, but re-derive the shade so a
+            // stale "ongoing" card cannot keep offering a Cancel that does nothing.
+            if (before == null || before.isTerminal()) {
+                AemNotificationController.publishAll(context, store);
+                AemTransferService.refresh(context);
+                return;
+            }
             store.record(AemActivityStore.EVENT_CANCELLED, before, AemActivityStore.ORIGIN_NOTIFICATION);
             notifyOwner(AemNotificationController.ACTION_CANCEL, id);
             AemNotificationController.publishAll(context, store);

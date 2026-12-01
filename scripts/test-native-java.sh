@@ -22,7 +22,7 @@ rm -rf "$work"
 mkdir -p "$work"
 
 mapfile -t sources < <(find tests/native/stub -name '*.java' -print)
-sources+=(native/AemActivityStore.java)
+sources+=(native/AemActivityStore.java native/AemTransferControl.java)
 sources+=(tests/native/AemActivityStoreTest.java)
 
 compile() {
