@@ -46,6 +46,52 @@ check("PC ↔ PC (aem-peer/1) transfer surface exists and is wired", () => {
   const docs = fs.readFileSync("docs/pc-transfer.md","utf8");
   if (!/6-digit confirmation code/.test(docs) || !/aem-peer\/1/.test(docs)) throw new Error("pc-transfer docs must describe pairing and the protocol id");
 });
+check("Android notifications and background downloads are wired", () => {
+  // These files are copied into the Capacitor project by the Android workflow, so a
+  // missing file or a dropped guard is a build failure there, not a nice-to-have.
+  const files = [
+    "native/AemActivityStore.java",
+    "native/AemNotificationController.java",
+    "native/AemNotificationActionReceiver.java",
+    "native/AemTransferControl.java",
+    "native/AemTransferService.java",
+    "src/services/notifications/activity.ts",
+    "src/components/ActivityPanel.tsx",
+    "scripts/test-native-java.sh",
+  ];
+  for (const f of files) if (!fs.existsSync(f)) throw new Error(f + " missing");
+
+  const store = fs.readFileSync("native/AemActivityStore.java", "utf8");
+  for (const guard of ["DIRECTION_SEND", "DIRECTION_RECEIVE", "STATE_CANCELLED", "isSuperseded", "nextAttempt", "sync("])
+    if (!store.includes(guard)) throw new Error(`the activity store lost ${guard}`);
+
+  const service = fs.readFileSync("native/AemTransferService.java", "utf8");
+  if (!/FOREGROUND_SERVICE_TYPE_DATA_SYNC|ServiceInfo/.test(service)) throw new Error("the transfer service must declare a data-sync foreground type");
+  if (!/isForeground/.test(service)) throw new Error("the transfer service must report whether it is running");
+
+  const plugin = fs.readFileSync("native/AemInstallerPlugin.java", "utf8");
+  for (const guard of ["PARTIAL_WAKE_LOCK", "ensureBackgroundWork", "workerFinished", "downloadWarning"])
+    if (!plugin.includes(guard)) throw new Error(`background downloads lost ${guard}`);
+  if (!/AemActivityStore\.EVENT_CANCELLED/.test(plugin)) throw new Error("cancel must be written to the shared store");
+
+  const controller = fs.readFileSync("native/AemNotificationController.java", "utf8");
+  if (!/AemNotificationActionReceiver\.class/.test(controller)) throw new Error("notification actions must target the receiver explicitly");
+  if (!/isDownload\(\)/.test(controller)) throw new Error("pause/resume must stay download-only (a transfer cannot pause)");
+
+  const manifest = fs.readFileSync("native/patch_android_manifest.py", "utf8");
+  for (const guard of ["POST_NOTIFICATIONS", "WAKE_LOCK", "AemNotificationActionReceiver", "foregroundServiceType=\"dataSync\""])
+    if (!manifest.includes(guard)) throw new Error(`the manifest patch lost ${guard}`);
+
+  const workflow = fs.readFileSync(".github/workflows/aem-android-final.yml", "utf8");
+  for (const name of ["AemActivityStore.java", "AemNotificationController.java", "AemNotificationActionReceiver.java", "AemTransferControl.java"])
+    if (!workflow.includes(`cp native/${name}`)) throw new Error(`the Android build does not copy ${name}`);
+  if (!workflow.includes("scripts/test-native-java.sh")) throw new Error("the Android build must run the native store tests");
+
+  const panel = fs.readFileSync("src/components/ActivityPanel.tsx", "utf8");
+  for (const guard of ["Clear finished", "directionLabel", "canRemove"])
+    if (!panel.includes(guard)) throw new Error(`the activity panel lost ${guard}`);
+});
+
 check("Renderer build configuration exists", () => {
   if (!fs.existsSync("vite.config.ts")) throw new Error("vite.config.ts missing");
 });

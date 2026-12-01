@@ -37,10 +37,21 @@ public class AemInstallerPlugin extends Plugin {
     private static final int NOTIFICATION_BASE = 38000;
     private android.content.BroadcastReceiver installReceiver;
     private android.content.BroadcastReceiver packageReceiver;
+    /**
+     * Held while any download worker is alive. The foreground service keeps the
+     * process at foreground priority; this keeps the CPU awake through a screen-off
+     * doze window, which is the difference between a download that finishes
+     * overnight and one that silently stops at 40 %.
+     */
+    private android.os.PowerManager.WakeLock wakeLock;
+    private int activeWorkers = 0;
 
     @Override public void load() {
         super.load();
         ensureNotificationChannel();
+        // Rows written by a previous process are still authoritative for what the
+        // shade shows; nothing is running for them, so they must not look live.
+        reconcileInterruptedDownloads();
         installReceiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context context, android.content.Intent intent) {
                 String dlId = intent.getStringExtra("aem_download_id");
@@ -51,8 +62,25 @@ public class AemInstallerPlugin extends Plugin {
                 out.put("status", status);
                 out.put("message", intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE));
                 if (dlId != null && !dlId.isEmpty()) {
-                    clearDownloadNotification(dlId);
+                    DownloadSpec spec = downloadSpecs.remove(dlId);
+                    AemActivityStore.Row row = store().get(dlId);
+                    if (row != null && !row.isTerminal()) {
+                        if (status == android.content.pm.PackageInstaller.STATUS_SUCCESS) {
+                            store().record(AemActivityStore.EVENT_COMPLETED, row, AemActivityStore.ORIGIN_SYSTEM);
+                        } else {
+                            AemActivityStore.Row failed = row.copy();
+                            failed.error = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
+                            store().record(AemActivityStore.EVENT_FAILED, failed, AemActivityStore.ORIGIN_SYSTEM);
+                        }
+                        AemNotificationController.publishAll(getContext(), store());
+                    } else if (row == null && spec != null && status == android.content.pm.PackageInstaller.STATUS_SUCCESS) {
+                        // The row was removed from the app while Android finished;
+                        // still give the user one result notice.
+                        publishDownload(spec, AemActivityStore.EVENT_COMPLETED, AemActivityStore.STAGE_SAVING, -1L, -1L, "Installed", "");
+                    }
+                    AemTransferControl.unregister(dlId, downloadOwner);
                     getContext().getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).edit().remove("session_" + dlId).remove("path_" + dlId).apply();
+                    AemTransferService.refresh(getContext());
                 }
                 notifyListeners("installResult", out);
             }
@@ -101,36 +129,189 @@ public class AemInstallerPlugin extends Plugin {
     private final java.util.Set<String> cancelledDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.Set<String> pausedDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.concurrent.ConcurrentHashMap<String, DownloadSpec> downloadSpecs = new java.util.concurrent.ConcurrentHashMap<>();
+    // Downloads outlive this plugin instance when the web view is recreated; the
+    // durable activity store is what the app and the notification both read.
+    private AemActivityStore activityStore;
+    private final AemTransferControl.Owner downloadOwner = new AemTransferControl.Owner() {
+        @Override public void pause(String id) { pauseDownloadById(id); }
+        @Override public void resume(String id) { resumeDownloadById(id); }
+        @Override public void cancel(String id) { cancelDownloadById(id, AemActivityStore.ORIGIN_NOTIFICATION); }
+    };
     private void ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationManager nm = (NotificationManager) getContext().getSystemService(android.content.Context.NOTIFICATION_SERVICE);
-            if (nm != null) nm.createNotificationChannel(new NotificationChannel(NOTIFICATION_CHANNEL, "AEM downloads", NotificationManager.IMPORTANCE_LOW));
-        }
+        // One controller owns the wording, the channels and the actions, so a
+        // download notification and a transfer notification cannot disagree.
+        AemNotificationController.ensureChannels(getContext());
+    }
+
+    private AemActivityStore store() {
+        if (activityStore == null) activityStore = new AemActivityStore(getContext());
+        return activityStore;
     }
     private int notificationId(String id) { return NOTIFICATION_BASE + Math.abs(id == null ? 0 : id.hashCode() % 10000); }
-    private void notifyDownload(String id, String title, String text, int progress, boolean ongoing) {
-        if (id == null || id.isEmpty()) return;
-        try {
-            NotificationManager nm=(NotificationManager)getContext().getSystemService(android.content.Context.NOTIFICATION_SERVICE);
-            if(nm==null)return;
-            Intent open=getContext().getPackageManager().getLaunchIntentForPackage(getContext().getPackageName());
-            PendingIntent pi=open==null?null:PendingIntent.getActivity(getContext(),notificationId(id),open,PendingIntent.FLAG_UPDATE_CURRENT|(Build.VERSION.SDK_INT>=23?PendingIntent.FLAG_IMMUTABLE:0));
-            Notification.Builder b=Build.VERSION.SDK_INT>=26?new Notification.Builder(getContext(),NOTIFICATION_CHANNEL):new Notification.Builder(getContext());
-            b.setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle(title).setContentText(text).setOngoing(ongoing).setOnlyAlertOnce(true);
-            if(pi!=null)b.setContentIntent(pi);
-            if(progress>=0)b.setProgress(100,Math.max(0,Math.min(100,progress)),false);
-            nm.notify(notificationId(id),b.build());
-        } catch(Exception ignored) {}
+
+    private static JSObject activityJson(AemActivityStore.Row row) {
+        JSObject out = new JSObject();
+        out.put("id", row.id);
+        out.put("key", row.key);
+        out.put("attempt", row.attempt);
+        out.put("kind", row.kind);
+        out.put("direction", row.direction);
+        out.put("peer", row.peer);
+        out.put("name", row.name);
+        out.put("size", row.size);
+        out.put("offset", row.offset);
+        out.put("stage", row.stage);
+        out.put("state", row.state);
+        out.put("startedAt", row.startedAt);
+        out.put("updatedAt", row.updatedAt);
+        out.put("terminalAt", row.terminalAt);
+        out.put("completedAt", row.completedAt);
+        out.put("cancelVia", row.cancelVia);
+        out.put("detail", row.detail);
+        out.put("error", row.error);
+        out.put("sha256", row.sha256);
+        out.put("appId", row.appId);
+        out.put("packageIdentity", row.packageIdentity);
+        out.put("versionName", row.versionName);
+        out.put("versionCode", row.versionCode);
+        out.put("resumable", row.resumable);
+        out.put("title", row.title());
+        out.put("description", row.detailLine());
+        out.put("percent", row.percent());
+        out.put("terminal", row.isTerminal());
+        return out;
     }
-    private void clearDownloadNotification(String id) { try { NotificationManager nm=(NotificationManager)getContext().getSystemService(android.content.Context.NOTIFICATION_SERVICE); if(nm!=null&&id!=null)nm.cancel(notificationId(id)); } catch(Exception ignored) {} }
+
+    private void notifyActivityChanged(AemActivityStore.Row row) {
+        try {
+            JSObject out = row == null ? new JSObject() : activityJson(row);
+            notifyListeners("activityChanged", out);
+        } catch (Exception ignored) { }
+    }
+
+    /** The in-app list reads the same rows the notification shade shows. */
+    @PluginMethod
+    public void listActivity(PluginCall call) {
+        JSArray rows = new JSArray();
+        try {
+            for (AemActivityStore.Row row : store().list()) rows.put(activityJson(row));
+        } catch (Exception ignored) { }
+        JSObject out = new JSObject();
+        out.put("activity", rows);
+        call.resolve(out);
+    }
+
+    /** Forget one finished row. Never deletes a file the user already received. */
+    @PluginMethod
+    public void removeActivity(PluginCall call) {
+        String id = call.getString("id", "");
+        if (id == null || id.isEmpty()) id = call.getString("downloadId", "");
+        if (id == null || id.isEmpty()) { call.reject("Activity ID is required"); return; }
+        AemActivityStore.Row row = store().get(id);
+        if (row != null && row.isOpen()) { call.reject("Finish or cancel this download before removing it", null); return; }
+        store().remove(id);
+        AemNotificationController.cancelNotification(getContext(), id);
+        AemNotificationController.publishAll(getContext(), store());
+        call.resolve();
+    }
+
+    /** Clear the finished rows only; running downloads are untouched. */
+    @PluginMethod
+    public void clearFinishedActivity(PluginCall call) {
+        int removed = store().clearFinished();
+        for (AemActivityStore.Row row : store().list()) {
+            if (row.isOpen()) AemNotificationController.publish(getContext(), store(), row.id);
+        }
+        AemNotificationController.publishAll(getContext(), store());
+        JSObject out = new JSObject();
+        out.put("removed", removed);
+        call.resolve(out);
+    }
+
+    /** Called on the download thread: the process must stay awake until it ends. */
+    private synchronized void workerStarted() {
+        activeWorkers++;
+        try {
+            if (wakeLock == null) {
+                android.os.PowerManager power = (android.os.PowerManager) getContext().getSystemService(android.content.Context.POWER_SERVICE);
+                if (power != null) wakeLock = power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "aem:download");
+            }
+            if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
+        } catch (Exception ignored) {
+            // A denied wake lock must never stop the download itself.
+        }
+    }
+
+    private synchronized void workerFinished() {
+        activeWorkers = Math.max(0, activeWorkers - 1);
+        try {
+            if (activeWorkers == 0 && wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Exception ignored) { }
+        if (activeWorkers == 0 && store().open().isEmpty()) AemTransferService.stop(getContext());
+    }
+
+    /**
+     * Start the foreground service *before* the first byte is requested, so the
+     * process is already protected when Android would otherwise freeze it. Returns
+     * false when it could not start, which the caller reports instead of pretending
+     * the download will survive the app going to the background.
+     */
+    private boolean ensureBackgroundWork() {
+        if (AemTransferService.isForeground()) return true;
+        try {
+            String[] line = AemNotificationController.foregroundText(store());
+            AemTransferService.start(getContext(), line[0], line[1]);
+        } catch (Exception ignored) {
+            // Fall through to the readiness check below.
+        }
+        return AemTransferService.isForeground();
+    }
+
+    /**
+     * Publish one download row through the shared controller. `state`, `stage`
+     * and `progress` describe the same fact the store keeps, so the shade and the
+     * app can never show different directions or different percentages.
+     */
+    private void publishDownload(DownloadSpec spec, String state, String stage, long done, long total, String detail, String error) {
+        if (spec == null || spec.downloadId == null || spec.downloadId.isEmpty()) return;
+        AemActivityStore.Row row = new AemActivityStore.Row();
+        row.id = spec.downloadId;
+        row.key = AemActivityStore.activityKey(AemActivityStore.KIND_DOWNLOAD, AemActivityStore.DIRECTION_RECEIVE, spec.packageIdentity == null || spec.packageIdentity.isEmpty() ? "AEM Store" : spec.packageIdentity, spec.filename);
+        row.kind = AemActivityStore.KIND_DOWNLOAD;
+        row.direction = AemActivityStore.DIRECTION_RECEIVE;
+        row.peer = spec.packageIdentity == null || spec.packageIdentity.isEmpty() ? "AEM Store" : spec.packageIdentity;
+        row.name = spec.filename;
+        row.size = Math.max(0L, total);
+        row.offset = Math.max(0L, done);
+        row.stage = stage == null ? AemActivityStore.STAGE_TRANSFERRING : stage;
+        row.state = state;
+        row.packageIdentity = spec.packageIdentity == null ? "" : spec.packageIdentity;
+        row.sha256 = spec.sha256 == null ? "" : spec.sha256;
+        row.versionCode = (int) Math.max(0L, spec.versionCode);
+        row.detail = detail == null ? "" : detail;
+        row.error = error == null ? "" : error;
+        row.startedAt = spec.startedAt;
+        if (AemActivityStore.EVENT_STARTED.equals(state)) {
+            store().begin(row, AemActivityStore.ORIGIN_APP);
+        } else {
+            store().record(state, row, AemActivityStore.ORIGIN_APP);
+        }
+        AemNotificationController.publishAll(getContext(), store());
+        AemTransferService.refresh(getContext());
+        notifyActivityChanged(store().get(spec.downloadId));
+    }
+
+    private void clearDownloadNotification(String id) { AemNotificationController.cancelNotification(getContext(), id); }
 
     private static final class DownloadSpec {
         final String url, filename, mode, sha256, packageIdentity, signingCert, downloadId;
         final long versionCode;
         final boolean wifiOnly, allowDowngrade, allowSameVersion;
+        final long startedAt;
         DownloadSpec(String url, String filename, String mode, String sha256, String packageIdentity, String signingCert, long versionCode, String downloadId, boolean wifiOnly, boolean allowDowngrade, boolean allowSameVersion) {
             this.url=url; this.filename=filename; this.mode=mode; this.sha256=sha256; this.packageIdentity=packageIdentity; this.signingCert=signingCert;
             this.versionCode=versionCode; this.downloadId=downloadId; this.wifiOnly=wifiOnly; this.allowDowngrade=allowDowngrade; this.allowSameVersion=allowSameVersion;
+            this.startedAt=System.currentTimeMillis();
         }
     }
     private static final class DownloadPausedException extends IOException {
@@ -244,20 +425,58 @@ public class AemInstallerPlugin extends Plugin {
 
         DownloadSpec spec = new DownloadSpec(url, filename, mode, expectedSha256, expectedPackage, expectedSigningCert, expectedVersionCode, downloadId, wifiOnly, allowDowngrade, allowSameVersion);
         if (!downloadId.isEmpty()) {
+            // A finished or cancelled attempt is never restarted in place: the app
+            // and the shade would otherwise show progress for a file that is gone.
+            AemActivityStore.Row existing = store().get(downloadId);
+            if (existing != null && existing.isTerminal()) {
+                JSObject ended = new JSObject();
+                ended.put("downloadId", downloadId);
+                ended.put("cancelled", AemActivityStore.STATE_CANCELLED.equals(existing.state));
+                ended.put("alreadyEnded", true);
+                ended.put("message", existing.detailLine());
+                call.resolve(ended);
+                return;
+            }
             cancelledDownloads.remove(downloadId);
             pausedDownloads.remove(downloadId);
             downloadSpecs.put(downloadId, spec);
-            notifyDownload(downloadId, "AEM Store", "Download starting…", 0, true);
+            AemTransferControl.register(downloadId, downloadOwner);
+            publishDownload(spec, AemActivityStore.EVENT_STARTED, AemActivityStore.STAGE_QUEUED, 0L, -1L, "Starting", "");
         }
         startDownloadAndInstall(spec, call);
     }
 
     private void startDownloadAndInstall(final DownloadSpec spec, final PluginCall call) {
         new Thread(() -> {
+            workerStarted();
+            boolean backgroundReady = ensureBackgroundWork();
+            if (!backgroundReady) {
+                // Be honest instead of downloading something that may be frozen
+                // halfway: the app can still run it, it just cannot promise the OS
+                // will keep the process alive while the screen is off.
+                JSObject warning = new JSObject();
+                warning.put("downloadId", spec.downloadId);
+                warning.put("backgroundUnavailable", true);
+                warning.put("message", "Android did not allow background download; keep AEM open until this finishes");
+                notifyListeners("downloadWarning", warning);
+            }
             try {
+                // A cancel from the notification may have landed before this worker
+                // started; never download bytes the user already cancelled.
+                if (!spec.downloadId.isEmpty() && store().isTerminal(spec.downloadId)) {
+                    AemActivityStore.Row ended = store().get(spec.downloadId);
+                    JSObject out = new JSObject();
+                    out.put("downloadId", spec.downloadId);
+                    out.put("cancelled", ended != null && AemActivityStore.STATE_CANCELLED.equals(ended.state));
+                    out.put("alreadyEnded", true);
+                    call.resolve(out);
+                    return;
+                }
                 pausedDownloads.remove(spec.downloadId);
                 ensureInstalledCompatibility(spec.packageIdentity, spec.signingCert, spec.versionCode, spec.allowDowngrade, spec.allowSameVersion);
                 File downloaded = download(spec.url, spec.filename, spec.sha256, spec.downloadId, spec.wifiOnly);
+                if (isCancelled(spec.downloadId)) throw new IOException("Download cancelled");
+                publishDownload(spec, AemActivityStore.EVENT_STAGE, AemActivityStore.STAGE_INSTALLING, downloaded.length(), downloaded.length(), "Android installer is processing", "");
                 install(downloaded, spec.mode, spec.packageIdentity, spec.signingCert, spec.versionCode, spec.downloadId);
                 downloadSpecs.remove(spec.downloadId);
                 JSObject out = new JSObject();
@@ -265,19 +484,53 @@ public class AemInstallerPlugin extends Plugin {
                 out.put("file", downloaded.getAbsolutePath());
                 call.resolve(out);
             } catch (DownloadPausedException e) {
+                AemTransferControl.unregister(spec.downloadId, downloadOwner);
                 JSObject out = new JSObject(); out.put("paused", true); out.put("downloadId", spec.downloadId); call.resolve(out);
             } catch (Exception e) {
+                AemTransferControl.unregister(spec.downloadId, downloadOwner);
                 if (pausedDownloads.contains(spec.downloadId)) {
                     JSObject out = new JSObject(); out.put("paused", true); out.put("downloadId", spec.downloadId); call.resolve(out); return;
                 }
                 downloadSpecs.remove(spec.downloadId);
-                clearDownloadNotification(spec.downloadId);
-                if (cancelledDownloads.remove(spec.downloadId)) {
+                if (cancelledDownloads.remove(spec.downloadId) || store().isTerminal(spec.downloadId)) {
+                    // The row's terminal state was already written by whoever
+                    // cancelled it, from the app or the notification. Report the
+                    // stored outcome instead of inventing a second one.
                     JSObject out = new JSObject(); out.put("cancelled", true); out.put("downloadId", spec.downloadId); call.resolve(out); return;
                 }
+                publishDownload(spec, AemActivityStore.EVENT_FAILED, AemActivityStore.STAGE_TRANSFERRING, 0L, -1L, "", e.getMessage() == null ? "Installation failed" : e.getMessage());
                 call.reject(e.getMessage() == null ? "Installation failed" : e.getMessage(), e);
+            } finally {
+                // Release the wake lock on every exit path (success, pause, cancel,
+                // failure) so a finished download cannot keep the CPU awake.
+                workerFinished();
             }
         }, "aem-installer").start();
+    }
+
+    /**
+     * After a process restart nothing is downloading. A row that still says
+     * "active" is therefore a lie the user would act on (pause a ghost), so it is
+     * closed once, here, with an honest reason.
+     */
+    private void reconcileInterruptedDownloads() {
+        try {
+            boolean changed = false;
+            for (AemActivityStore.Row row : store().list()) {
+                if (!AemActivityStore.KIND_DOWNLOAD.equals(row.kind) || !row.isOpen()) continue;
+                if (downloadSpecs.containsKey(row.id)) continue;
+                AemActivityStore.Row failed = row.copy();
+                failed.error = "AEM was closed before this download finished";
+                failed.detail = "AEM was closed before this download finished";
+                store().record(AemActivityStore.EVENT_FAILED, failed, AemActivityStore.ORIGIN_SYSTEM);
+                changed = true;
+            }
+            if (changed) AemNotificationController.publishAll(getContext(), store());
+        } catch (Exception ignored) { }
+    }
+
+    private boolean isCancelled(String id) {
+        return id != null && (cancelledDownloads.contains(id) || store().isTerminal(id) && AemActivityStore.STATE_CANCELLED.equals(store().get(id).state));
     }
 
     @PluginMethod
@@ -300,38 +553,83 @@ public class AemInstallerPlugin extends Plugin {
     public void pauseDownload(PluginCall call) {
         String id = call.getString("downloadId", "");
         if (id.isEmpty()) { call.reject("Download ID is required"); return; }
+        AemActivityStore.Row row = store().get(id);
+        if (row != null && row.isTerminal()) { call.reject("That download already " + row.state, null); return; }
+        pauseDownloadById(id);
+        JSObject out = new JSObject(); out.put("paused", true); call.resolve(out);
+    }
+
+    /** Shared by the app button and the notification action. */
+    void pauseDownloadById(String id) {
+        if (id == null || id.isEmpty()) return;
         pausedDownloads.add(id);
         HttpURLConnection connection = activeDownloads.remove(id);
         if (connection != null) connection.disconnect();
-        JSObject out = new JSObject(); out.put("paused", true); call.resolve(out);
+        DownloadSpec spec = downloadSpecs.get(id);
+        if (spec != null) publishDownload(spec, AemActivityStore.EVENT_PAUSED, AemActivityStore.STAGE_TRANSFERRING, -1L, -1L, "Paused", "");
     }
 
     @PluginMethod
     public void resumeDownload(PluginCall call) {
         String id = call.getString("downloadId", "");
+        if (id.isEmpty()) { call.reject("Download ID is required"); return; }
+        AemActivityStore.Row row = store().get(id);
+        if (row != null && row.isTerminal()) { call.reject("That download already " + row.state + "; start it again instead", null); return; }
         DownloadSpec spec = downloadSpecs.get(id);
         if (spec == null) { call.reject("No resumable download session found"); return; }
+        resumeDownloadById(id);
+        JSObject out = new JSObject(); out.put("started", true); call.resolve(out);
+    }
+
+    void resumeDownloadById(String id) {
+        DownloadSpec spec = downloadSpecs.get(id);
+        if (spec == null) return;
         pausedDownloads.remove(id);
-        startDownloadAndInstall(spec, call);
+        AemTransferControl.register(id, downloadOwner);
+        publishDownload(spec, AemActivityStore.EVENT_RESUMED, AemActivityStore.STAGE_TRANSFERRING, -1L, -1L, "Resuming", "");
+        startDownloadAndInstall(spec, null);
     }
 
     @PluginMethod
     public void cancelDownload(PluginCall call) {
         String id = call.getString("downloadId", "");
-        cancelledDownloads.add(id);
-        pausedDownloads.remove(id);
-        HttpURLConnection connection = activeDownloads.remove(id);
-        if (connection != null) connection.disconnect();
-        DownloadSpec spec = downloadSpecs.remove(id);
-        if (spec != null) {
-            File dir = new File(getContext().getCacheDir(), "aem-downloads");
-            File partial = new File(dir, spec.filename.replaceAll("[^A-Za-z0-9._-]", "_") + "." + spec.downloadId.replaceAll("[^A-Za-z0-9._-]", "_") + ".part");
-            if (partial.exists()) partial.delete();
-        }
+        if (id.isEmpty()) { call.reject("Download ID is required"); return; }
+        cancelDownloadById(id, AemActivityStore.ORIGIN_APP);
         JSObject out = new JSObject(); out.put("cancelled", true); call.resolve(out);
     }
 
+    /**
+     * One cancel path for the app button and the notification action. The durable
+     * row is written first, so a download thread that was about to report success
+     * finds a terminal row and reports "cancelled" instead of overwriting it.
+     */
+    void cancelDownloadById(String id, String origin) {
+        if (id == null || id.isEmpty()) return;
+        AemActivityStore.Row row = store().get(id);
+        if (row != null && row.isTerminal()) return;
+        cancelledDownloads.add(id);
+        pausedDownloads.remove(id);
+        if (row != null) store().record(AemActivityStore.EVENT_CANCELLED, row, origin);
+        HttpURLConnection connection = activeDownloads.remove(id);
+        if (connection != null) connection.disconnect();
+        DownloadSpec spec = downloadSpecs.remove(id);
+        if (spec != null) deletePartial(spec);
+        AemTransferControl.unregister(id, downloadOwner);
+        AemNotificationController.publishAll(getContext(), store());
+        AemTransferService.refresh(getContext());
+    }
+
+    private void deletePartial(DownloadSpec spec) {
+        try {
+            File dir = new File(getContext().getCacheDir(), "aem-downloads");
+            File partial = new File(dir, spec.filename.replaceAll("[^A-Za-z0-9._-]", "_") + "." + spec.downloadId.replaceAll("[^A-Za-z0-9._-]", "_") + ".part");
+            if (partial.exists()) partial.delete();
+        } catch (Exception ignored) { }
+    }
+
+
     private File download(String source, String filename, String expectedSha256, String downloadId, boolean wifiOnly) throws Exception {
+        DownloadSpec activeSpec = downloadSpecs.get(downloadId);
         if (wifiOnly && !isWifiConnected()) throw new IOException("Network unavailable: Wi-Fi-only downloads are enabled.");
         URL parsedUrl = new URL(source);
         if (!"https".equalsIgnoreCase(parsedUrl.getProtocol())) throw new IOException("Only HTTPS package URLs are supported");
@@ -345,8 +643,12 @@ public class AemInstallerPlugin extends Plugin {
         if (!safeId.isEmpty()) activeDownloads.put(safeId, c);
         c.setInstanceFollowRedirects(true);
         c.setConnectTimeout(30000);
-        c.setReadTimeout(120000);
+        // Without a socket-level timeout a radio that went to sleep mid-body can
+        // block a read forever: the wake lock then holds the CPU for a download
+        // that will never finish. 90 s of silence is a dead connection, not slow Wi-Fi.
+        c.setReadTimeout(90000);
         c.setRequestProperty("User-Agent", "AEM Store");
+        c.setRequestProperty("Accept-Encoding", "identity");
         if (existing > 0) c.setRequestProperty("Range", "bytes=" + existing + "-");
         c.connect();
         int status = c.getResponseCode();
@@ -358,8 +660,9 @@ public class AemInstallerPlugin extends Plugin {
             if (!safeId.isEmpty()) activeDownloads.put(safeId, c);
             c.setInstanceFollowRedirects(true);
             c.setConnectTimeout(30000);
-            c.setReadTimeout(120000);
+            c.setReadTimeout(90000);
             c.setRequestProperty("User-Agent", "AEM Store");
+            c.setRequestProperty("Accept-Encoding", "identity");
             c.connect();
             status = c.getResponseCode();
         }
@@ -373,19 +676,27 @@ public class AemInstallerPlugin extends Plugin {
         if (!append) existing = 0L;
         long total = c.getContentLengthLong();
         if (total > 0 && append) total += existing;
-        long done = existing, lastEmit = 0;
+        if (activeSpec != null) publishDownload(activeSpec, AemActivityStore.EVENT_PROGRESS, AemActivityStore.STAGE_TRANSFERRING, existing, total, "Downloading", "");
+        long done = existing, lastEmit = 0, lastNotify = 0;
         try (InputStream in = new BufferedInputStream(c.getInputStream());
              OutputStream os = new BufferedOutputStream(new FileOutputStream(partial, append))) {
             byte[] buf = new byte[1024 * 64];
             int n;
             while ((n = in.read(buf)) >= 0) {
+                // A paused row keeps its .part file; the next attempt sends a Range
+                // header and continues from `existing` instead of restarting.
                 if (n == 0) continue;
-                if (cancelledDownloads.contains(downloadId)) throw new IOException("Download cancelled");
+                if (cancelledDownloads.contains(downloadId) || isCancelled(downloadId)) throw new IOException("Download cancelled");
                 if (pausedDownloads.contains(downloadId)) throw new DownloadPausedException();
                 os.write(buf, 0, n);
                 done += n;
                 long now = System.currentTimeMillis();
-                if (total > 0) notifyDownload(downloadId, "Downloading " + filename, (int)(done * 100L / total) + "%", (int)(done * 100L / total), true);
+                // One notification update every 500 ms: the shade stays live without
+                // the framework dropping frames on a slow phone.
+                if (activeSpec != null && now - lastNotify >= 500L) {
+                    lastNotify = now;
+                    publishDownload(activeSpec, AemActivityStore.EVENT_PROGRESS, AemActivityStore.STAGE_TRANSFERRING, done, total, "Downloading", "");
+                }
                 if (now - lastEmit >= 250 || (total > 0 && done >= total)) {
                     JSObject progress = new JSObject();
                     progress.put("downloadId", downloadId);
@@ -399,14 +710,13 @@ public class AemInstallerPlugin extends Plugin {
             activeDownloads.remove(downloadId);
             c.disconnect();
         }
-        if (cancelledDownloads.contains(downloadId)) throw new IOException("Download cancelled");
+        if (cancelledDownloads.contains(downloadId) || isCancelled(downloadId)) throw new IOException("Download cancelled");
         if (pausedDownloads.contains(downloadId)) throw new DownloadPausedException();
 
         String fileId = java.util.UUID.nameUUIDFromBytes(safeId.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
         File out = new File(dir, fileId + "-" + filename.replaceAll("[^A-Za-z0-9._-]", "_"));
         if (out.exists()) out.delete();
         if (!partial.renameTo(out)) throw new IOException("Unable to finalize downloaded package");
-        notifyDownload(downloadId, "Download complete", filename, 100, false);
         if (expectedSha256 != null && !expectedSha256.isEmpty()) {
             String actual = sha256(out);
             if (!actual.equalsIgnoreCase(expectedSha256)) {
@@ -414,6 +724,9 @@ public class AemInstallerPlugin extends Plugin {
                 throw new IOException("Package integrity check failed");
             }
         }
+        // Downloading is finished, not installing: the row stays open (and the
+        // notification stays live) until Android reports the install outcome.
+        if (activeSpec != null) publishDownload(activeSpec, AemActivityStore.EVENT_STAGE, AemActivityStore.STAGE_VERIFYING, out.length(), out.length(), "Verified · waiting for the Android installer", "");
         return out;
     }
 
@@ -482,6 +795,7 @@ public class AemInstallerPlugin extends Plugin {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             try { getContext().startActivity(intent); }
             catch (ActivityNotFoundException e) { throw new IOException("No Android package installer is available on this device.", e); }
+            AemTransferControl.unregister(expectedDownloadId, downloadOwner);
             monitorSystemInstall(expectedPackage, expectedVersionCode, expectedDownloadId, prevUpdated, prevCode);
             return;
         }
@@ -541,6 +855,17 @@ public class AemInstallerPlugin extends Plugin {
                     if (sameCodeFresh) { installed = true; break; }
                 } catch (Exception ignored) {}
                 try { Thread.sleep(1000L); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+            }
+            AemActivityStore.Row row = downloadId == null ? null : store().get(downloadId);
+            if (row != null && !row.isTerminal()) {
+                if (installed) store().record(AemActivityStore.EVENT_COMPLETED, row, AemActivityStore.ORIGIN_SYSTEM);
+                else {
+                    AemActivityStore.Row failed = row.copy();
+                    failed.error = "Installation was not completed";
+                    store().record(AemActivityStore.EVENT_FAILED, failed, AemActivityStore.ORIGIN_SYSTEM);
+                }
+                AemNotificationController.publishAll(getContext(), store());
+                AemTransferService.refresh(getContext());
             }
             JSObject out = new JSObject();
             out.put("downloadId", downloadId);

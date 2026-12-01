@@ -137,6 +137,10 @@ public class AemTransferActivity extends Activity {
     private static final String HISTORY_KEY = "items";
     private static final String TRANSFER_FOLDER = "AEM Transfer";
     private static final String ACTION_INSTALL_STATUS = "com.aem.store.AEM_TRANSFER_INSTALL";
+    /** Key the notification actions use to reach this screen's transfer owner. */
+    private static final String OWNER_KEY = "aem.transfer.activity";
+    /** Notification actions arrive here through {@link AemTransferControl}. */
+    static final String ACTION_NOTIFICATION_CONTROL = "com.aem.store.transfer.CONTROL";
     private static final String TIMING_TAG = "AEM_TRANSFER_TIMING";
 
     private static final long MAX_ITEM_BYTES = 50L * 1024L * 1024L * 1024L;
@@ -212,6 +216,21 @@ public class AemTransferActivity extends Activity {
     private static final int MAX_P2P_BUSY_RETRIES = 2;
     private static final long DISCOVERY_INTERVAL_MS = 2800L;
     private final ArrayList<ActiveReceive> activeReceives = new ArrayList<>();
+    /** The rows the notification shade and the in-app list both read. */
+    private AemActivityStore activityStore;
+    private String transferActivityId;
+    private String receiveActivityId;
+    private String installActivityId;
+    private int transferAttempt;
+    private int receiveAttempt;
+    private int installAttempt;
+    private final AemTransferControl.Owner transferOwner = new AemTransferControl.Owner() {
+        @Override public void pause(String id) { runOnUiThread(new Runnable() { @Override public void run() {
+            toast("A file transfer cannot pause; cancel it instead");
+        } }); }
+        @Override public void resume(String id) { runOnUiThread(new Runnable() { @Override public void run() { startSendingSelection(); } }); }
+        @Override public void cancel(String id) { runOnUiThread(new Runnable() { @Override public void run() { cancelTransferRow(id); } }); }
+    };
 
     private static final class ActiveReceive {
         String sender;
@@ -403,6 +422,9 @@ public class AemTransferActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         final long startupAt = SystemClock.elapsedRealtime();
         super.onCreate(state);
+        // Notification Cancel/Pause/Resume reach this screen through the shared
+        // control channel, so they run exactly the code the on-screen button runs.
+        AemTransferControl.register(OWNER_KEY, transferOwner);
         logTiming("activity_create", "sdk=" + Build.VERSION.SDK_INT);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         initTheme(getIntent());
@@ -413,6 +435,8 @@ public class AemTransferActivity extends Activity {
         logTiming("activity_stage", "stage=p2p_initialized elapsed_ms=" + elapsedMillisSince(startupAt));
         registerInstallReceiver();
         pruneResumeFiles();
+        AemNotificationController.ensureChannels(this);
+        AemNotificationController.publishAll(this, activityStore());
         render();
         logTiming("activity_ready", "elapsed_ms=" + elapsedMillisSince(startupAt));
     }
@@ -421,6 +445,18 @@ public class AemTransferActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (intent == null) return;
+        // A notification tap says which screen it is about, so "Downloading"
+        // never lands the user on the send tab.
+        String requestedSection = intent.getStringExtra("section");
+        if (requestedSection != null && (requestedSection.equals("Transfer") || requestedSection.equals("Downloads") || requestedSection.equals("History"))) {
+            section = requestedSection;
+            if ("Downloads".equals(section) || "History".equals(section)) { nearby = false; scanning = false; }
+            render();
+        }
+        if (AemTransferControl.OP_CANCEL.equals(intent.getStringExtra("operation"))) {
+            String id = intent.getStringExtra(AemNotificationController.EXTRA_ID);
+            if (AemTransferControl.OP_CANCEL.equals(AemTransferControl.takePending(id))) cancelActiveTransferFromNotification();
+        }
         String appearance = intent.getStringExtra("appearance");
         if (appearance == null) return;
         boolean nextLight = "light".equalsIgnoreCase(appearance);
@@ -505,6 +541,21 @@ public class AemTransferActivity extends Activity {
         // A real config change keeps the link alive (the manifest also pins configChanges);
         // any other destruction must release the group, the socket and the foreground service.
         if (!isChangingConfigurations()) {
+            // The rows must say what really happened when the screen goes away:
+            // an open row with nobody working on it is a lie the shade would keep
+            // showing. Partial files stay on disk, so this is "interrupted", not
+            // "cancelled".
+            if (sendingNow.get() || incomingBusy.get()) {
+                if (transferActivityId != null && !activityEndedElsewhere(transferActivityId)) {
+                    finishActivity(transferActivityId, AemActivityStore.EVENT_FAILED, "Interrupted · AEM Transfer was closed", "AEM Transfer was closed");
+                }
+                if (receiveActivityId != null && !activityEndedElsewhere(receiveActivityId)) {
+                    finishActivity(receiveActivityId, AemActivityStore.EVENT_FAILED, "Interrupted · AEM Transfer was closed", "AEM Transfer was closed");
+                }
+            }
+            AemTransferControl.unregister(OWNER_KEY, transferOwner);
+            if (transferActivityId != null) AemTransferControl.unregister(transferActivityId, transferOwner);
+            if (receiveActivityId != null) AemTransferControl.unregister(receiveActivityId, transferOwner);
             teardownLink();
             io.shutdownNow();
             thumbnailIo.shutdownNow();
@@ -542,6 +593,132 @@ public class AemTransferActivity extends Activity {
             @Override public void onSuccess() { }
             @Override public void onFailure(int reason) { }
         };
+    }
+
+    // ------------------------------------------------------------------ activity store
+
+    private AemActivityStore activityStore() {
+        if (activityStore == null) activityStore = new AemActivityStore(this);
+        return activityStore;
+    }
+
+    private void publishActivity() {
+        try {
+            AemNotificationController.publishAll(this, activityStore());
+            AemTransferService.refresh(this);
+        } catch (Exception ignored) { }
+    }
+
+    /**
+     * Start a fresh attempt for one thing. Attempts are counted per key so a
+     * second send of the same file never reuses the finished row (and never
+     * rewrites its outcome).
+     */
+    private String beginActivity(String kind, String direction, String peer, String name, long size, String sha256) {
+        String key = AemActivityStore.activityKey(kind, direction, peer, name);
+        int attempt = activityStore().nextAttempt(key);
+        AemActivityStore.Row row = new AemActivityStore.Row();
+        row.key = key;
+        row.attempt = attempt;
+        row.id = AemActivityStore.activityId(key, attempt);
+        row.kind = kind;
+        row.direction = direction;
+        row.peer = peer;
+        row.name = name;
+        row.size = Math.max(0L, size);
+        row.sha256 = sha256 == null ? "" : sha256;
+        row.stage = AemActivityStore.STAGE_QUEUED;
+        row.state = AemActivityStore.STATE_ACTIVE;
+        row.startedAt = System.currentTimeMillis();
+        row.updatedAt = row.startedAt;
+        row.origin = AemActivityStore.ORIGIN_APP;
+        AemActivityStore.Row stored = activityStore().begin(row, AemActivityStore.ORIGIN_APP);
+        publishActivity();
+        return stored.id;
+    }
+
+    /**
+     * Observe one row. The store decides whether the observation still applies:
+     * progress after a cancel is dropped, progress after a newer retry is dropped,
+     * and a terminal row is never reopened.
+     */
+    private void updateActivity(String id, String event, long offset, long size, String stage, String detail) {
+        if (id == null) return;
+        if (activityStore().isSuperseded(id)) return;
+        AemActivityStore.Row row = activityStore().get(id);
+        if (row == null) return;
+        if (offset >= 0L) row.offset = offset;
+        if (size > 0L) row.size = size;
+        if (stage != null) row.stage = stage;
+        if (detail != null) row.detail = detail;
+        row.updatedAt = System.currentTimeMillis();
+        AemActivityStore.Row stored = activityStore().record(event, row, AemActivityStore.ORIGIN_APP);
+        if (stored == null) return;
+        AemNotificationController.publish(this, activityStore(), stored.id);
+        AemTransferService.refresh(this);
+        if ("Downloads".equals(section)) scheduleRender();
+    }
+
+    private void scheduleRender() {
+        ui.removeCallbacks(renderRunnable);
+        ui.post(renderRunnable);
+    }
+
+    private final Runnable renderRunnable = new Runnable() {
+        @Override public void run() {
+            if (!isFinishing() && !isDestroyed()) render();
+        }
+    };
+
+    private void finishActivity(String id, String event, String detail, String error) {
+        if (id == null) return;
+        AemActivityStore.Row row = activityStore().get(id);
+        if (row == null) return;
+        if (detail != null) row.detail = detail;
+        if (error != null) row.error = error;
+        activityStore().record(event, row, AemActivityStore.ORIGIN_APP);
+        AemTransferControl.unregister(id, transferOwner);
+        publishActivity();
+    }
+
+    /** True when the row was already ended elsewhere (a notification cancel, say). */
+    private boolean activityEndedElsewhere(String id) {
+        if (id == null) return false;
+        AemActivityStore.Row row = activityStore().get(id);
+        return row != null && row.isTerminal();
+    }
+
+    /**
+     * Cancel one row from any surface. A Wi-Fi Direct session transfers the batch
+     * over one socket, so cancelling the file that is on the wire ends the link
+     * (the remaining files are reported as cancelled, never as failed). That is
+     * the honest outcome, and it is the same one the in-app Cancel button gives.
+     */
+    private void cancelTransferRow(String id) {
+        AemActivityStore.Row row = activityStore().get(id);
+        if (row != null && !row.isTerminal()) activityStore().record(AemActivityStore.EVENT_CANCELLED, row, AemActivityStore.ORIGIN_NOTIFICATION);
+        boolean active = sendingNow.get() || incomingBusy.get();
+        if (!active) {
+            AemTransferControl.unregister(id, transferOwner);
+            publishActivity();
+            render();
+            return;
+        }
+        if (incomingBusy.get() && !sendingNow.get()) {
+            // Stop accepting bytes for this session; the socket is closed by the
+            // receive worker's own guard, which now sees a terminal row.
+            receiveArmed = false;
+            closeServer();
+            runOnUiThread(new Runnable() { @Override public void run() {
+                showBanner("Incoming transfer cancelled", "No further bytes are accepted. Partial data is kept for a resume.", TONE_ACCENT, 5000);
+                render();
+            } });
+            publishActivity();
+            return;
+        }
+        Runnable cancel = activeTransferCancel;
+        if (cancel != null) cancel.run();
+        else publishActivity();
     }
 
     // ------------------------------------------------------------------ palette
@@ -2360,6 +2537,17 @@ public class AemTransferActivity extends Activity {
             }
         });
 
+        // Every transfer the store knows about, with its real direction. This is
+        // the same list the notification shade summarises, so a cancel in either
+        // place shows up in both without a refresh dance.
+        ArrayList<AemActivityStore.Row> openRows = new ArrayList<>();
+        ArrayList<AemActivityStore.Row> finishedRows = new ArrayList<>();
+        for (AemActivityStore.Row row : activityStore().list()) {
+            if (!AemActivityStore.KIND_TRANSFER.equals(row.kind)) continue;
+            if (row.isOpen()) openRows.add(row);
+            else if (row.isTerminal()) finishedRows.add(row);
+        }
+
         LinearLayout head = card();
         head.setPadding(dp(16), dp(13), dp(16), dp(13));
         head.addView(eyebrow("Saved on this phone"));
@@ -2374,6 +2562,12 @@ public class AemTransferActivity extends Activity {
         });
         head.addView(refresh, new LinearLayout.LayoutParams(WRAP, WRAP));
         addCard(head);
+
+        // Live rows from the store: cancel, pause and result are one model.
+        if (!openRows.isEmpty()) {
+            addSectionLabel(openRows.size() == 1 ? "1 active transfer" : openRows.size() + " active transfers");
+            for (int index = 0; index < openRows.size(); index++) addCard(activityCard(openRows.get(index)));
+        }
 
         // Active receives: show in-progress/resumable transfers with progress bar
         if (!activeReceives.isEmpty() || receiving) {
@@ -2429,6 +2623,143 @@ public class AemTransferActivity extends Activity {
             }
             if (files.size() > limit) content.addView(body("Showing the 200 most recent files."));
         }
+
+        if (!finishedRows.isEmpty()) {
+            addSectionLabel("Recent transfer results");
+            int shown = Math.min(finishedRows.size(), 30);
+            for (int index = 0; index < shown; index++) addCard(activityCard(finishedRows.get(index)));
+            LinearLayout actions = card();
+            actions.setPadding(dp(14), dp(10), dp(14), dp(10));
+            TextView clear = link("Clear finished transfers");
+            clear.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    for (AemActivityStore.Row row : activityStore().list()) {
+                        if (AemActivityStore.KIND_TRANSFER.equals(row.kind) && row.isTerminal()) {
+                            activityStore().remove(row.id);
+                            AemNotificationController.cancelNotification(AemTransferActivity.this, row.id);
+                        }
+                    }
+                    publishActivity();
+                    render();
+                }
+            });
+            actions.addView(clear, new LinearLayout.LayoutParams(WRAP, WRAP));
+            addCard(actions);
+        }
+    }
+
+    /** One row from the shared store, with the actions that actually apply to it. */
+    private View activityCard(final AemActivityStore.Row row) {
+        LinearLayout card = card();
+        int tone = AemActivityStore.STATE_COMPLETED.equals(row.state) ? TONE_SUCCESS
+                : AemActivityStore.STATE_FAILED.equals(row.state) || AemActivityStore.STATE_CANCELLED.equals(row.state) ? TONE_DANGER
+                : AemActivityStore.STATE_DECLINED.equals(row.state) || AemActivityStore.STATE_PAUSED.equals(row.state) ? TONE_WARNING
+                : TONE_ACCENT;
+        card.setBackground(rounded(withAlpha(toneColor(tone), lightTheme ? 16 : 20), 16, withAlpha(toneColor(tone), 70)));
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView directionBadge = text(row.isSending() ? "OUT" : "IN", 9.5f, toneColor(tone));
+        directionBadge.setTypeface(bold());
+        directionBadge.setLetterSpacing(0.1f);
+        directionBadge.setPadding(dp(7), dp(4), dp(7), dp(4));
+        directionBadge.setBackground(rounded(withAlpha(toneColor(tone), lightTheme ? 18 : 26), 8));
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(WRAP, WRAP);
+        badgeParams.setMargins(0, 0, dp(9), 0);
+        headerRow.addView(directionBadge, badgeParams);
+
+        TextView name = text(row.name, 13f, ink());
+        name.setTypeface(bold());
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        headerRow.addView(name, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        TextView state = text(row.title(), 10.5f, toneColor(tone));
+        state.setTypeface(bold());
+        headerRow.addView(state);
+        card.addView(headerRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        TextView meta = text((row.isSending() ? "To " : "From ") + row.peer + " · " + row.detailLine(), 11f, secondary());
+        meta.setPadding(0, dp(5), 0, 0);
+        meta.setMaxLines(3);
+        card.addView(meta);
+
+        if (row.isOpen() && row.size > 0L) {
+            ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(100);
+            bar.setProgress(row.percent());
+            bar.setProgressTintList(ColorStateList.valueOf(toneColor(tone)));
+            LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(MATCH, dp(6));
+            barParams.setMargins(0, dp(9), 0, 0);
+            card.addView(bar, barParams);
+        }
+        if (row.isOpen() && row.size <= 0L) {
+            ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setIndeterminate(true);
+            bar.setIndeterminateTintList(ColorStateList.valueOf(toneColor(tone)));
+            LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(MATCH, dp(6));
+            barParams.setMargins(0, dp(9), 0, 0);
+            card.addView(bar, barParams);
+        }
+
+        if (row.isOpen()) {
+            LinearLayout actions = new LinearLayout(this);
+            actions.setPadding(0, dp(9), 0, 0);
+            TextView cancel = pill("Cancel", false, 36);
+            cancel.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    AemActivityStore.Row current = activityStore().get(row.id);
+                    if (current == null || current.isTerminal()) { render(); return; }
+                    // Same durable write as the notification action, then the owner
+                    // is told to stop. One cancel path, two surfaces.
+                    activityStore().record(AemActivityStore.EVENT_CANCELLED, current, AemActivityStore.ORIGIN_APP);
+                    AemTransferControl.request(row.id, AemTransferControl.OP_CANCEL);
+                    publishActivity();
+                    render();
+                }
+            });
+            actions.addView(cancel, new LinearLayout.LayoutParams(0, dp(36), 1f));
+            TextView remove = pill("Remove from list", false, 36);
+            remove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    toast("Cancel this transfer before removing it");
+                }
+            });
+            LinearLayout.LayoutParams removeParams = new LinearLayout.LayoutParams(0, dp(36), 1f);
+            removeParams.setMargins(dp(6), 0, 0, 0);
+            actions.addView(remove, removeParams);
+            card.addView(actions);
+        } else if (AemActivityStore.STATE_FAILED.equals(row.state) && row.isSending()) {
+            LinearLayout actions = new LinearLayout(this);
+            actions.setPadding(0, dp(9), 0, 0);
+            TextView remove = pill("Remove from list", false, 36);
+            remove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    activityStore().remove(row.id);
+                    AemNotificationController.cancelNotification(AemTransferActivity.this, row.id);
+                    publishActivity();
+                    render();
+                }
+            });
+            actions.addView(remove, new LinearLayout.LayoutParams(0, dp(36), 1f));
+            card.addView(actions);
+        } else {
+            LinearLayout actions = new LinearLayout(this);
+            actions.setPadding(0, dp(9), 0, 0);
+            TextView remove = pill("Remove from list", false, 36);
+            remove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    activityStore().remove(row.id);
+                    AemNotificationController.cancelNotification(AemTransferActivity.this, row.id);
+                    publishActivity();
+                    render();
+                }
+            });
+            actions.addView(remove, new LinearLayout.LayoutParams(0, dp(36), 1f));
+            card.addView(actions);
+        }
+        return card;
     }
 
     private View downloadCard(final File file) {
@@ -2451,8 +2782,11 @@ public class AemTransferActivity extends Activity {
         name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         texts.addView(name);
+        // The list says received, because that is the only direction these files
+        // arrived in; a pasted file from another app is labelled as such instead of
+        // pretending it was transferred.
         String when = new SimpleDateFormat("d MMM · HH:mm", Locale.getDefault()).format(new Date(file.lastModified()));
-        TextView meta = text(format(file.length()) + " · " + when, 10.5f, muted());
+        TextView meta = text("Incoming · " + format(file.length()) + " · " + when, 10.5f, muted());
         meta.setPadding(0, dp(2), 0, 0);
         texts.addView(meta);
         row.addView(texts, new LinearLayout.LayoutParams(0, WRAP, 1f));
@@ -3761,6 +4095,16 @@ public class AemTransferActivity extends Activity {
         sessionActive.set(true);
         senderRole = true;
         sendAborted = false;
+        // One row per file, so cancelling one file never cancels the batch and
+        // each file keeps its own direction, hash and outcome.
+        final ArrayList<String> attemptIds = new ArrayList<>();
+        final String peerLabel = remoteName == null || remoteName.trim().isEmpty() ? "nearby phone" : remoteName;
+        for (int index = 0; index < items.size(); index++) {
+            Item item = items.get(index);
+            attemptIds.add(beginActivity(AemActivityStore.KIND_TRANSFER, AemActivityStore.DIRECTION_SEND, peerLabel, item.label(), item.size, ""));
+        }
+        transferActivityId = attemptIds.isEmpty() ? null : attemptIds.get(0);
+        for (int index = 0; index < attemptIds.size(); index++) AemTransferControl.register(attemptIds.get(index), transferOwner);
         activeTransferCancel = new Runnable() {
             @Override public void run() {
                 if (!sendingNow.get()) return;
@@ -3769,6 +4113,9 @@ public class AemTransferActivity extends Activity {
                 closeQuietly(activeSendSocket);
                 activeSendSocket = null;
                 activeTransferCancel = null;
+                for (int index = 0; index < attemptIds.size(); index++) {
+                    finishActivity(attemptIds.get(index), AemActivityStore.EVENT_CANCELLED, "Cancelled in the app", null);
+                }
                 showBanner("Transfer cancelled", "The link stays open so you can send again.", TONE_ACCENT, 4000);
                 updateBottomBar();
             }
@@ -3789,11 +4136,21 @@ public class AemTransferActivity extends Activity {
                         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                         if (sendAborted) {
                             sendAborted = false;
+                            for (int index = 0; index < attemptIds.size(); index++) {
+                                if (!activityEndedElsewhere(attemptIds.get(index))) {
+                                    finishActivity(attemptIds.get(index), AemActivityStore.EVENT_CANCELLED, "Cancelled in the app", null);
+                                }
+                            }
                             updateBottomBar();
                             render();
                             return;
                         }
                         if (error == null) {
+                            for (int index = 0; index < attemptIds.size(); index++) {
+                                if (activityEndedElsewhere(attemptIds.get(index))) continue;
+                                updateActivity(attemptIds.get(index), AemActivityStore.EVENT_COMPLETED, -1L, -1L, AemActivityStore.STAGE_SAVING, "Verified on the other phone");
+                                AemTransferControl.unregister(attemptIds.get(index), transferOwner);
+                            }
                             for (int index = 0; index < items.size(); index++) {
                                 Item item = items.get(index);
                                 recordHistory("SENT", item.path, item.size, "Verified");
@@ -3813,6 +4170,10 @@ public class AemTransferActivity extends Activity {
                                     TONE_SUCCESS, 7000);
                             render();
                         } else {
+                            for (int index = 0; index < attemptIds.size(); index++) {
+                                if (activityEndedElsewhere(attemptIds.get(index))) continue;
+                                finishActivity(attemptIds.get(index), AemActivityStore.EVENT_FAILED, "Interrupted", error);
+                            }
                             AemTransferService.stop(AemTransferActivity.this);
                             if (receiving) AemTransferService.update("Ready to receive", "Waiting for a nearby phone");
                             showBanner("Transfer interrupted", error, TONE_DANGER, 0, "Retry", new Runnable() {
@@ -3950,6 +4311,15 @@ public class AemTransferActivity extends Activity {
                     long left = item.size - offset;
                     while (left > 0) {
                         if (!sessionActive.get()) throw new IOException("The transfer was stopped.");
+                        // A cancel written by the notification is authoritative even
+                        // if the banner-driven flag has not been read yet.
+                        if (index < attemptIds.size() && activityStore().isTerminal(attemptIds.get(index))) {
+                            AemActivityStore.Row row = activityStore().get(attemptIds.get(index));
+                            if (row != null && AemActivityStore.STATE_CANCELLED.equals(row.state)) {
+                                sendAborted = true;
+                                throw new IOException("The transfer was cancelled.");
+                            }
+                        }
                         int read = input.read(buffer, 0, (int) Math.min(buffer.length, left));
                         if (read < 0) throw new EOFException("The source file changed while sending.");
                         out.write(buffer, 0, read);
@@ -3961,6 +4331,11 @@ public class AemTransferActivity extends Activity {
                             paintedAt = now;
                             final String detail = percent(done, total) + "% · " + meter.update(done) + " · " + item.label();
                             final int value = percent(done, total);
+                            // The store decides whether progress still applies: a
+                            // row cancelled from the shade stays cancelled.
+                            updateActivity(index < attemptIds.size() ? attemptIds.get(index) : null,
+                                    AemActivityStore.EVENT_PROGRESS, done, total,
+                                    AemActivityStore.STAGE_TRANSFERRING, percent(done, total) + "% · " + meter.update(done));
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     showTransferBanner("Sending " + (items.size() == 1 ? "1 item" : items.size() + " items"), detail, value, true);
@@ -4100,6 +4475,12 @@ public class AemTransferActivity extends Activity {
                     }
                 });
                 recordHistory("DECLINED", senderLabel, total, "Declined on this phone");
+                for (int index = 0; index < headers.size(); index++) {
+                    String id = beginActivity(AemActivityStore.KIND_TRANSFER, AemActivityStore.DIRECTION_RECEIVE,
+                            senderLabel, baseName(headers.get(index).path), headers.get(index).size, "");
+                    AemActivityStore.Row row = activityStore().get(id);
+                    if (row != null) finishActivity(id, AemActivityStore.EVENT_DECLINED, "Declined on this phone", null);
+                }
                 return;
             }
 
@@ -4108,6 +4489,16 @@ public class AemTransferActivity extends Activity {
             connected = true;
             out.writeInt(1);
             File destination = transferDir();
+            // Start one receiving row per incoming file, named after the sender so
+            // the shade says "Receiving from <phone>" and "from" is never guessed.
+            final ArrayList<String> receiveIds = new ArrayList<>();
+            for (int index = 0; index < count; index++) {
+                Header header = headers.get(index);
+                receiveIds.add(beginActivity(AemActivityStore.KIND_TRANSFER, AemActivityStore.DIRECTION_RECEIVE,
+                        senderLabel, baseName(header.path), header.size, ""));
+            }
+            receiveActivityId = receiveIds.isEmpty() ? null : receiveIds.get(0);
+            for (int index = 0; index < receiveIds.size(); index++) AemTransferControl.register(receiveIds.get(index), transferOwner);
             long[] offsets = new long[count];
             for (int index = 0; index < count; index++) {
                 if (replay) {
@@ -4173,6 +4564,12 @@ public class AemTransferActivity extends Activity {
 
             for (int index = 0; index < count; index++) {
                 if (!receiveArmed) throw new IOException("Receiving was stopped.");
+                if (index < receiveIds.size()) {
+                    AemActivityStore.Row row = activityStore().get(receiveIds.get(index));
+                    if (row != null && AemActivityStore.STATE_CANCELLED.equals(row.state)) {
+                        throw new IOException("Receiving was cancelled.");
+                    }
+                }
                 Header header = headers.get(index);
                 long offset = offsets[index];
                 if (header.size == 0L && !resumeFile(id, index, "done").exists()) {
@@ -4186,6 +4583,7 @@ public class AemTransferActivity extends Activity {
                     }
                     resumeFile(id, index, "done").createNewFile();
                     recordHistory("RECEIVED", emptyTarget.getName(), 0L, "Verified");
+                    if (index < receiveIds.size()) updateActivity(receiveIds.get(index), AemActivityStore.EVENT_COMPLETED, 0L, 0L, AemActivityStore.STAGE_SAVING, "Saved to Downloads/AEM Transfer");
                     continue;
                 }
                 if (offset >= header.size) continue;
@@ -4223,6 +4621,9 @@ public class AemTransferActivity extends Activity {
                             final long totalSnapshot = total;
                             final String detail = percent(doneSnapshot, totalSnapshot) + "% · " + meter.update(doneSnapshot) + " · " + baseName(header.path);
                             final int value = percent(doneSnapshot, totalSnapshot);
+                            updateActivity(index < receiveIds.size() ? receiveIds.get(index) : null,
+                                    AemActivityStore.EVENT_PROGRESS, doneSnapshot, totalSnapshot,
+                                    AemActivityStore.STAGE_TRANSFERRING, percent(doneSnapshot, totalSnapshot) + "% · " + meter.update(doneSnapshot));
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     showTransferBanner("Receiving from " + senderLabel, detail, value, true);
@@ -4260,6 +4661,10 @@ public class AemTransferActivity extends Activity {
                 File done = resumeFile(id, index, "done");
                 if (!done.createNewFile() && !done.exists()) throw new IOException("Cannot store resume state.");
                 recordHistory("RECEIVED", target.getName(), target.length(), "Verified");
+                if (index < receiveIds.size() && !activityEndedElsewhere(receiveIds.get(index))) {
+                    updateActivity(receiveIds.get(index), AemActivityStore.EVENT_COMPLETED, target.length(), target.length(),
+                            AemActivityStore.STAGE_SAVING, "Saved to Downloads/AEM Transfer");
+                }
                 logTiming("receiver_file_saved", "item_index=" + index + " bytes=" + header.size
                         + " finalize_ms=" + elapsedMillisSince(finalizeStartedAt));
             }
@@ -4315,6 +4720,11 @@ public class AemTransferActivity extends Activity {
                 Header first = headers.get(0);
                 recordHistory("FAILED", first.path, total,
                         "Interrupted · partial data kept for resume");
+                for (int index = 0; index < receiveIds.size(); index++) {
+                    if (activityEndedElsewhere(receiveIds.get(index))) continue;
+                    finishActivity(receiveIds.get(index), AemActivityStore.EVENT_FAILED,
+                            "Interrupted · partial data kept for resume", message);
+                }
             }
         } finally {
             if (locked) incomingBusy.set(false);

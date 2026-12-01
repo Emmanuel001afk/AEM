@@ -31,6 +31,12 @@ jobs:
           mkdir -p /tmp/aem-java-tests
           javac -d /tmp/aem-java-tests native/AemPackageArchive.java tests/native/AemPackageArchiveTest.java
           java -cp /tmp/aem-java-tests com.aem.store.AemPackageArchiveTest
+      - name: Test shared transfer/download activity rules on JVM
+        run: bash scripts/test-native-java.sh
+      - name: Check native Java cross-file references
+        run: |
+          pip install --quiet javalang
+          python3 scripts/check-native-java.py
       - run: npm ci
       - name: Typecheck
         run: |
@@ -55,6 +61,10 @@ jobs:
       - run: cp native/MainActivity.java android/app/src/main/java/com/aem/store/MainActivity.java
       - run: cp native/InstallResultReceiver.java android/app/src/main/java/com/aem/store/InstallResultReceiver.java
       - run: cp native/InstallConfirmationActivity.java android/app/src/main/java/com/aem/store/InstallConfirmationActivity.java
+      - run: cp native/AemActivityStore.java android/app/src/main/java/com/aem/store/AemActivityStore.java
+      - run: cp native/AemNotificationController.java android/app/src/main/java/com/aem/store/AemNotificationController.java
+      - run: cp native/AemNotificationActionReceiver.java android/app/src/main/java/com/aem/store/AemNotificationActionReceiver.java
+      - run: cp native/AemTransferControl.java android/app/src/main/java/com/aem/store/AemTransferControl.java
       - run: python3 native/patch_android_manifest.py android/app/src/main/AndroidManifest.xml
       - run: npx --yes @capacitor/cli@7.4.4 copy android
 

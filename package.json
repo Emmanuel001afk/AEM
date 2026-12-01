@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "AEM Store — personal software distribution store with integrated Android emulator for Windows",
+  "description": "AEM Store \u2014 personal software distribution store with integrated Android emulator for Windows",
   "author": "AEM Team <aem@aem.store>",
   "license": "MIT",
   "productName": "AEM Store",
@@ -30,7 +30,8 @@
     "test": "npm run typecheck && npm run verify",
     "preview": "vite preview",
     "postinstall": "electron-builder install-app-deps || true",
-    "test:unit": "npm run build:electron && node --test tests/*.test.mjs"
+    "test:unit": "npm run build:electron && node --test tests/*.test.mjs && npm run test:native",
+    "test:native": "bash scripts/test-native-java.sh"
   },
   "dependencies": {
     "@capacitor/core": "7.4.4",
@@ -63,7 +64,7 @@
   "build": {
     "appId": "com.aem.store",
     "productName": "AEM Store",
-    "copyright": "Copyright © 2025 AEM Team",
+    "copyright": "Copyright \u00a9 2025 AEM Team",
     "directories": {
       "output": "release",
       "buildResources": "resources"

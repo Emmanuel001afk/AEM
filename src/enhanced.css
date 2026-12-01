@@ -15,3 +15,40 @@
 .store:not(.dark) .setting{border-bottom-color:#12121618}
 .store:not(.dark) .choice{background:#12121608}
 .store:not(.dark) .build-form input,.store:not(.dark) .build-form select{background:#ffffff;border-color:#12121620}
+
+/* Transfers & downloads panel: the in-app view of the same rows the Android
+   notification shows. Live work is never offered for deletion, so the red
+   action is only used where a cancel is real. */
+.activity-panel{max-height:min(72vh,640px);overflow:auto}
+.activity-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 4px}
+.activity-tab{background:#ffffff08;border:1px solid #ffffff14;border-radius:99px;padding:6px 11px;font-size:.76rem;color:inherit;cursor:pointer}
+.activity-tab.active{background:#f04444;border-color:#f04444;color:#fff}
+.activity-groups{display:grid;gap:14px;margin-top:10px}
+.activity-group h3{font-size:.72rem;letter-spacing:.09em;text-transform:uppercase;opacity:.6;margin:0 0 6px}
+.activity-row{display:grid;gap:8px;padding:11px;border:1px solid #ffffff12;border-radius:12px;background:#ffffff05;margin-bottom:8px}
+.activity-row-main{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:start}
+.activity-row-text{display:grid;gap:3px;min-width:0}
+.activity-row-text strong{font-size:.86rem;overflow-wrap:anywhere}
+.activity-row-text small{font-size:.74rem;opacity:.68;line-height:1.4}
+.direction-badge{font-size:.62rem;letter-spacing:.08em;text-transform:uppercase;padding:3px 7px;border-radius:99px;border:1px solid transparent;white-space:nowrap}
+.direction-badge.incoming{background:#1d7f4d33;border-color:#1d7f4d66;color:#7ee2ab}
+.direction-badge.outgoing{background:#2e5bd733;border-color:#2e5bd766;color:#9fb8ff}
+.activity-kind{font-size:.66rem;opacity:.55}
+.activity-progress{height:5px;border-radius:99px;background:#ffffff14;overflow:hidden;margin-top:2px}
+.activity-progress span{display:block;height:100%;background:#f04444;transition:width .3s ease}
+.activity-row-actions{display:flex;justify-content:flex-end}
+.activity-row-actions .choice{padding:5px 10px;font-size:.74rem}
+.danger-choice{border-color:#f0444466;color:#ffb3b3}
+.activity-empty{padding:14px 6px;opacity:.7;font-size:.84rem;line-height:1.5}
+.activity-error{margin:8px 0 0;padding:9px 11px;border:1px solid #f0444466;border-radius:10px;background:#f044441a;font-size:.8rem}
+.activity-footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid #ffffff12;font-size:.78rem}
+.activity-footer span{opacity:.72;flex:1 1 100%}
+.activity-row.state-cancelled .activity-row-text strong,.activity-row.state-cancelled .activity-row-text small{opacity:.55;text-decoration:line-through}
+.activity-row.state-failed{border-color:#f0444455}
+.store:not(.dark) .activity-row{background:#12121605;border-color:#12121614}
+.store:not(.dark) .activity-tab{background:#12121608;border-color:#12121614}
+.store:not(.dark) .activity-tab.active{background:#c62a30;border-color:#c62a30;color:#fff}
+.store:not(.dark) .activity-progress{background:#1212161a}
+.store:not(.dark) .activity-footer{border-top-color:#12121618}
+.store:not(.dark) .activity-error{background:#fdecec;color:#8a1c1c}
+.store:not(.dark) .danger-choice{color:#a81111;border-color:#c62a3055}

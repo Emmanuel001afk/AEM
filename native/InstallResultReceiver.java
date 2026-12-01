@@ -26,6 +26,30 @@ public class InstallResultReceiver extends android.content.BroadcastReceiver {
         }
 
         android.util.Log.i("AEM_INSTALL", "status=" + status + " " + message);
+
+        // Write the outcome where the notification and the in-app list read it.
+        // This receiver runs after AEM may already have been killed, so it is the
+        // only place that can close a row the user last saw as "Installing".
+        String activityId = intent.getStringExtra("aem_download_id");
+        if (activityId != null && !activityId.isEmpty()) {
+            try {
+                AemActivityStore store = new AemActivityStore(context);
+                AemActivityStore.Row row = store.get(activityId);
+                if (row != null && !row.isTerminal()) {
+                    if (status == android.content.pm.PackageInstaller.STATUS_SUCCESS) {
+                        store.record(AemActivityStore.EVENT_COMPLETED, row, AemActivityStore.ORIGIN_SYSTEM);
+                    } else {
+                        AemActivityStore.Row failed = row.copy();
+                        failed.error = message == null || message.isEmpty() ? "Android rejected the installation" : message;
+                        store.record(AemActivityStore.EVENT_FAILED, failed, AemActivityStore.ORIGIN_SYSTEM);
+                    }
+                    AemNotificationController.publishAll(context, store);
+                    AemTransferService.refresh(context);
+                }
+            } catch (Exception error) {
+                android.util.Log.w("AEM_INSTALL", "Unable to record the install result", error);
+            }
+        }
         android.content.Intent event = new android.content.Intent("com.aem.store.INSTALL_RESULT");
         event.setPackage(context.getPackageName());
         event.putExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, status);

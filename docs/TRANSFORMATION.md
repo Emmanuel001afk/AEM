@@ -1,3 +1,38 @@
+# Android background downloads & one transfer row — 2026-12-01
+
+Downloads and file transfers now have **one durable row** (`native/AemActivityStore.java`, mirrored by
+`src/domain/activity.ts`) that the notification shade, the foreground service and the in-app list all read. A cancel
+in the shade and a cancel in the app write the same terminal row *before* the socket is closed, so a download thread
+that was a millisecond from reporting success reports `cancelled` instead; a completion that arrives after a cancel
+is refused, not merged. Direction (`Incoming`/`Outgoing`) and kind (`transfer`/`download`) belong to the row and can
+never be re-guessed from a later callback. `AemNotificationController` only offers Pause/Resume for downloads — a
+Wi-Fi Direct transfer has no pause frame, so it gets Cancel only rather than a button that does nothing.
+
+**Background downloads.** Starting a download now starts `AemTransferService` *before* the first byte is requested
+(data-sync foreground service, `POST_NOTIFICATIONS` declared), and the worker holds a partial wake lock for its whole
+life, released on every exit path. Socket reads time out after 90 s so a radio that slept mid-body cannot pin the CPU
+on a dead connection; the `.part` file stays and the next attempt resumes with `Range`. If Android refuses the
+foreground service, the app says so (`downloadWarning`) instead of silently downloading something the OS may freeze.
+A paused row is still open, so the service and wake lock are not released when bytes stop.
+
+**App install still needs one tap.** The APK download, hash check and the `PackageInstaller` session all run in the
+background, but Android only shows the install confirmation when the user taps it — that is the platform's consent
+model for `REQUEST_INSTALL_PACKAGES`, not a missing feature. `InstallResultReceiver` and the system-install monitor
+write the real outcome into the row, so a result that lands while AEM is dead is still shown correctly on return.
+
+**In-app organisation.** The Transfers panel groups rows into Now / Needs attention / Finished, groups them by peer
+or app, shows the IN/OUT direction badge, and offers per-row Cancel (live) or Remove (terminal) plus "Clear finished".
+`src/services/notifications/activity.ts` holds those rules and is covered by `tests/notifications-activity.test.mjs`.
+
+**Verification.** `npm run typecheck`, `npm run typecheck:electron`, `npm run build:renderer`, `npm run test:unit`
+(126 tests) and `python3 scripts/check-native-java.py` pass. The Java cannot be compiled in this environment (no
+`javac`); CI runs `bash scripts/test-native-java.sh` (real `javac` + the store tests) plus the cross-file reference
+check, and Gradle compiles the Android classes. **Not** verified on hardware: a multi-GB download through a screen-off
+doze window, a phone call interrupting the transfer, the shade action buttons, and the installer confirmation while
+the app is backgrounded.
+
+---
+
 # AEM PC ↔ PC transfer (`aem-peer/1`) — 2026-11-20
 
 A separately versioned desktop-to-desktop channel now exists: two AEM Store installs pair over the LAN with a

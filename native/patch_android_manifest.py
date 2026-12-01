@@ -14,6 +14,17 @@ if "FOREGROUND_SERVICE" not in s:
         count=1,
     )
 
+# A screen-off download must not be frozen by doze. WAKE_LOCK is what lets the
+# download worker hold a partial wake lock; without it the CPU can sleep and the
+# transfer stalls at any percentage until the user wakes the phone.
+if "WAKE_LOCK" not in s:
+    s = re.sub(
+        manifest_open,
+        r'\1\n    <uses-permission android:name="android.permission.WAKE_LOCK" />',
+        s,
+        count=1,
+    )
+
 if "INTERNET" not in s:
     s = re.sub(
         manifest_open,
@@ -120,6 +131,19 @@ if "InstallResultReceiver" not in s:
         '    <receiver android:name=".InstallResultReceiver" android:exported="false" />\n</application>',
         1,
     )
+
+# Notification actions (Cancel / Pause / Resume / Open / Dismissed) must reach this
+# app while it is not running, so the receiver is explicitly registered. It is not
+# exported: only this app's own PendingIntents can reach it.
+if "AemNotificationActionReceiver" not in s:
+    s = s.replace(
+        "</application>",
+        '    <receiver android:name=".AemNotificationActionReceiver" android:exported="false" />\n</application>',
+        1,
+    )
+
+# GET_TASKS is not needed; POST_NOTIFICATIONS is added above on API 33+, where a
+# notification the user never granted cannot be posted at all.
 
 if 'android:icon="@drawable/aem_launcher"' not in s:
     if re.search(r'android:icon="[^"]+"', s):
