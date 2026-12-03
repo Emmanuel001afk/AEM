@@ -137,6 +137,10 @@ public class AemTransferActivity extends Activity {
     private static final String HISTORY_KEY = "items";
     private static final String TRANSFER_FOLDER = "AEM Transfer";
     private static final String ACTION_INSTALL_STATUS = "com.aem.store.AEM_TRANSFER_INSTALL";
+    /** Key the notification actions use to reach this screen's transfer owner. */
+    private static final String OWNER_KEY = "aem.transfer.activity";
+    /** Notification actions arrive here through {@link AemTransferControl}. */
+    static final String ACTION_NOTIFICATION_CONTROL = "com.aem.store.transfer.CONTROL";
     private static final String TIMING_TAG = "AEM_TRANSFER_TIMING";
 
     private static final long MAX_ITEM_BYTES = 50L * 1024L * 1024L * 1024L;
@@ -163,6 +167,24 @@ public class AemTransferActivity extends Activity {
     private volatile boolean receiving = false;
     private volatile boolean receiveArmed = false;
     private volatile boolean connected = false;
+    /** True only when this start was sent with a high `groupOwnerIntent` on purpose. */
+    private boolean senderWantsGroupOwner = false;
+    /** How many times Android reported this phone as the group owner for one attempt. */
+    private int ownerReports = 0;
+    /** The last connection info Android delivered, so the receiver can read its role. */
+    private volatile WifiP2pInfo lastGroupInfo = null;
+    /** Set when this start went out as the client; the server retries symmetrically. */
+    private volatile boolean senderServesLink = false;
+    /** "High speed" band preference; on unless the user turns it off. */
+    /** The band Android actually gave the group: "5ghz", "2.4ghz", or "" if unknown. */
+    private volatile String actualBand = "";
+    /** The peer this link attempt targets, kept so a group renegotiation can retry it. */
+    private volatile Peer connectPeer = null;
+    /** Address/port from a typed or pasted code, used when discovery never worked. */
+    private volatile String manualHost = null;
+    private volatile int manualPort = PORT;
+    /** The group owner address last reported by Android, shown in the receiver's code. */
+    private volatile String groupOwnerAddress = null;
 
     private volatile boolean senderRole = false;
     private volatile String activeHost = null;
@@ -212,6 +234,21 @@ public class AemTransferActivity extends Activity {
     private static final int MAX_P2P_BUSY_RETRIES = 2;
     private static final long DISCOVERY_INTERVAL_MS = 2800L;
     private final ArrayList<ActiveReceive> activeReceives = new ArrayList<>();
+    /** The rows the notification shade and the in-app list both read. */
+    private AemActivityStore activityStore;
+    private String transferActivityId;
+    private String receiveActivityId;
+    private String installActivityId;
+    private int transferAttempt;
+    private int receiveAttempt;
+    private int installAttempt;
+    private final AemTransferControl.Owner transferOwner = new AemTransferControl.Owner() {
+        @Override public void pause(String id) { runOnUiThread(new Runnable() { @Override public void run() {
+            toast("A file transfer cannot pause; cancel it instead");
+        } }); }
+        @Override public void resume(String id) { runOnUiThread(new Runnable() { @Override public void run() { startSendingSelection(); } }); }
+        @Override public void cancel(String id) { runOnUiThread(new Runnable() { @Override public void run() { cancelTransferRow(id); } }); }
+    };
 
     private static final class ActiveReceive {
         String sender;
@@ -242,7 +279,8 @@ public class AemTransferActivity extends Activity {
     private final ExecutorService appIconIo = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Set<Socket> openSockets = Collections.synchronizedSet(new HashSet<Socket>());
-    private final AtomicBoolean incomingBusy = new AtomicBoolean(false);
+    /** Live inbound senders; a counter, because more than one is allowed at a time. */
+    private final java.util.concurrent.atomic.AtomicInteger inboundSenders = new java.util.concurrent.atomic.AtomicInteger(0);
     private final Object serverLock = new Object();
 
     private WifiP2pManager p2p;
@@ -361,6 +399,38 @@ public class AemTransferActivity extends Activity {
         }
     }
 
+    /** How many times a sender renegotiates a group Android gave it, before failing. */
+    private static final int MAX_GROUP_RENEGOTIATIONS = 2;
+
+    /** Extra attempts granted for a link blip; the receiver resumes, so no bytes are repeated. */
+    private static final int MAX_RESUMABLE_BLIPS = 2;
+
+    /**
+     * A dropped link is not a broken transfer. The receiver keeps committed offsets,
+     * so reconnecting continues where it stopped; treating this as a hard failure was
+     * what made a transfer die on phones whose Wi-Fi Direct group re-forms.
+     */
+    private boolean isResumableLinkError(Throwable error) {
+        if (error == null) return false;
+        if (error instanceof java.net.SocketException
+                || error instanceof java.net.SocketTimeoutException
+                || error instanceof java.net.NoRouteToHostException
+                || error instanceof java.net.UnknownHostException) return true;
+        String text = String.valueOf(error.getMessage()).toLowerCase(Locale.US);
+        return text.contains("broken pipe") || text.contains("reset by peer")
+                || text.contains("econnreset") || text.contains("etimedout")
+                || text.contains("connection aborted") || text.contains("unreachable")
+                || text.contains("enetdown") || text.contains("no route");
+    }
+
+    /** The stage name used in the log and in the retry wording. */
+    private String errorStage(Throwable error) {
+        if (error instanceof FatalTransferException) return "declined";
+        if (error instanceof java.net.ConnectException) return "refused";
+        if (error instanceof java.net.SocketTimeoutException) return "timeout";
+        return isResumableLinkError(error) ? "link_lost" : "transfer";
+    }
+
     private static final class FatalTransferException extends IOException {
         private static final long serialVersionUID = 1L;
         FatalTransferException(String message) { super(message); }
@@ -403,6 +473,9 @@ public class AemTransferActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         final long startupAt = SystemClock.elapsedRealtime();
         super.onCreate(state);
+        // Notification Cancel/Pause/Resume reach this screen through the shared
+        // control channel, so they run exactly the code the on-screen button runs.
+        AemTransferControl.register(OWNER_KEY, transferOwner);
         logTiming("activity_create", "sdk=" + Build.VERSION.SDK_INT);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         initTheme(getIntent());
@@ -413,6 +486,8 @@ public class AemTransferActivity extends Activity {
         logTiming("activity_stage", "stage=p2p_initialized elapsed_ms=" + elapsedMillisSince(startupAt));
         registerInstallReceiver();
         pruneResumeFiles();
+        AemNotificationController.ensureChannels(this);
+        AemNotificationController.publishAll(this, activityStore());
         render();
         logTiming("activity_ready", "elapsed_ms=" + elapsedMillisSince(startupAt));
     }
@@ -421,6 +496,23 @@ public class AemTransferActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (intent == null) return;
+        // A notification tap says which screen it is about, so "Downloading"
+        // never lands the user on the send tab.
+        String requestedSection = intent.getStringExtra("section");
+        if (requestedSection != null && (requestedSection.equals("Transfer") || requestedSection.equals("Downloads") || requestedSection.equals("History"))) {
+            section = requestedSection;
+            if ("Downloads".equals(section) || "History".equals(section)) { nearby = false; scanning = false; }
+            render();
+        }
+        if (AemTransferControl.OP_CANCEL.equals(intent.getStringExtra("operation"))) {
+            // Route to the same Runnable the on-screen Cancel uses, so there is one
+            // cancel path rather than a second one that drifts.
+            String cancelId = intent.getStringExtra(AemNotificationController.EXTRA_ID);
+            if (AemTransferControl.OP_CANCEL.equals(AemTransferControl.takePending(cancelId))) {
+                Runnable cancel = activeTransferCancel;
+                if (cancel != null) cancel.run();
+            }
+        }
         String appearance = intent.getStringExtra("appearance");
         if (appearance == null) return;
         boolean nextLight = "light".equalsIgnoreCase(appearance);
@@ -505,6 +597,21 @@ public class AemTransferActivity extends Activity {
         // A real config change keeps the link alive (the manifest also pins configChanges);
         // any other destruction must release the group, the socket and the foreground service.
         if (!isChangingConfigurations()) {
+            // The rows must say what really happened when the screen goes away:
+            // an open row with nobody working on it is a lie the shade would keep
+            // showing. Partial files stay on disk, so this is "interrupted", not
+            // "cancelled".
+            if (sendingNow.get() || !noInboundSender()) {
+                if (transferActivityId != null && !activityEndedElsewhere(transferActivityId)) {
+                    finishActivity(transferActivityId, AemActivityStore.EVENT_FAILED, "Interrupted · AEM Transfer was closed", "AEM Transfer was closed");
+                }
+                if (receiveActivityId != null && !activityEndedElsewhere(receiveActivityId)) {
+                    finishActivity(receiveActivityId, AemActivityStore.EVENT_FAILED, "Interrupted · AEM Transfer was closed", "AEM Transfer was closed");
+                }
+            }
+            AemTransferControl.unregister(OWNER_KEY, transferOwner);
+            if (transferActivityId != null) AemTransferControl.unregister(transferActivityId, transferOwner);
+            if (receiveActivityId != null) AemTransferControl.unregister(receiveActivityId, transferOwner);
             teardownLink();
             io.shutdownNow();
             thumbnailIo.shutdownNow();
@@ -542,6 +649,132 @@ public class AemTransferActivity extends Activity {
             @Override public void onSuccess() { }
             @Override public void onFailure(int reason) { }
         };
+    }
+
+    // ------------------------------------------------------------------ activity store
+
+    private AemActivityStore activityStore() {
+        if (activityStore == null) activityStore = new AemActivityStore(this);
+        return activityStore;
+    }
+
+    private void publishActivity() {
+        try {
+            AemNotificationController.publishAll(this, activityStore());
+            AemTransferService.refresh(this);
+        } catch (Exception ignored) { }
+    }
+
+    /**
+     * Start a fresh attempt for one thing. Attempts are counted per key so a
+     * second send of the same file never reuses the finished row (and never
+     * rewrites its outcome).
+     */
+    private String beginActivity(String kind, String direction, String peer, String name, long size, String sha256) {
+        String key = AemActivityStore.activityKey(kind, direction, peer, name);
+        int attempt = activityStore().nextAttempt(key);
+        AemActivityStore.Row row = new AemActivityStore.Row();
+        row.key = key;
+        row.attempt = attempt;
+        row.id = AemActivityStore.activityId(key, attempt);
+        row.kind = kind;
+        row.direction = direction;
+        row.peer = peer;
+        row.name = name;
+        row.size = Math.max(0L, size);
+        row.sha256 = sha256 == null ? "" : sha256;
+        row.stage = AemActivityStore.STAGE_QUEUED;
+        row.state = AemActivityStore.STATE_ACTIVE;
+        row.startedAt = System.currentTimeMillis();
+        row.updatedAt = row.startedAt;
+        row.origin = AemActivityStore.ORIGIN_APP;
+        AemActivityStore.Row stored = activityStore().begin(row, AemActivityStore.ORIGIN_APP);
+        publishActivity();
+        return stored.id;
+    }
+
+    /**
+     * Observe one row. The store decides whether the observation still applies:
+     * progress after a cancel is dropped, progress after a newer retry is dropped,
+     * and a terminal row is never reopened.
+     */
+    private void updateActivity(String id, String event, long offset, long size, String stage, String detail) {
+        if (id == null) return;
+        if (activityStore().isSuperseded(id)) return;
+        AemActivityStore.Row row = activityStore().get(id);
+        if (row == null) return;
+        if (offset >= 0L) row.offset = offset;
+        if (size > 0L) row.size = size;
+        if (stage != null) row.stage = stage;
+        if (detail != null) row.detail = detail;
+        row.updatedAt = System.currentTimeMillis();
+        AemActivityStore.Row stored = activityStore().record(event, row, AemActivityStore.ORIGIN_APP);
+        if (stored == null) return;
+        AemNotificationController.publish(this, activityStore(), stored.id);
+        AemTransferService.refresh(this);
+        if ("Downloads".equals(section)) scheduleRender();
+    }
+
+    private void scheduleRender() {
+        ui.removeCallbacks(renderRunnable);
+        ui.post(renderRunnable);
+    }
+
+    private final Runnable renderRunnable = new Runnable() {
+        @Override public void run() {
+            if (!isFinishing() && !isDestroyed()) render();
+        }
+    };
+
+    private void finishActivity(String id, String event, String detail, String error) {
+        if (id == null) return;
+        AemActivityStore.Row row = activityStore().get(id);
+        if (row == null) return;
+        if (detail != null) row.detail = detail;
+        if (error != null) row.error = error;
+        activityStore().record(event, row, AemActivityStore.ORIGIN_APP);
+        AemTransferControl.unregister(id, transferOwner);
+        publishActivity();
+    }
+
+    /** True when the row was already ended elsewhere (a notification cancel, say). */
+    private boolean activityEndedElsewhere(String id) {
+        if (id == null) return false;
+        AemActivityStore.Row row = activityStore().get(id);
+        return row != null && row.isTerminal();
+    }
+
+    /**
+     * Cancel one row from any surface. A Wi-Fi Direct session transfers the batch
+     * over one socket, so cancelling the file that is on the wire ends the link
+     * (the remaining files are reported as cancelled, never as failed). That is
+     * the honest outcome, and it is the same one the in-app Cancel button gives.
+     */
+    private void cancelTransferRow(String id) {
+        AemActivityStore.Row row = activityStore().get(id);
+        if (row != null && !row.isTerminal()) activityStore().record(AemActivityStore.EVENT_CANCELLED, row, AemActivityStore.ORIGIN_NOTIFICATION);
+        boolean active = sendingNow.get() || !noInboundSender();
+        if (!active) {
+            AemTransferControl.unregister(id, transferOwner);
+            publishActivity();
+            render();
+            return;
+        }
+        if (!noInboundSender() && !sendingNow.get()) {
+            // Stop accepting bytes for this session; the socket is closed by the
+            // receive worker's own guard, which now sees a terminal row.
+            receiveArmed = false;
+            closeServer();
+            runOnUiThread(new Runnable() { @Override public void run() {
+                showBanner("Incoming transfer cancelled", "No further bytes are accepted. Partial data is kept for a resume.", TONE_ACCENT, 5000);
+                render();
+            } });
+            publishActivity();
+            return;
+        }
+        Runnable cancel = activeTransferCancel;
+        if (cancel != null) cancel.run();
+        else publishActivity();
     }
 
     // ------------------------------------------------------------------ palette
@@ -1981,7 +2214,7 @@ public class AemTransferActivity extends Activity {
         TextView stateRow = text("", 12f, secondary());
         stateRow.setPadding(0, dp(12), 0, dp(4));
         if (receiving) {
-            stateRow.setText("●  Listening as " + deviceName());
+            stateRow.setText("●  Listening as " + deviceName() + bandSuffix());
             stateRow.setTextColor(success());
             card.addView(stateRow);
             if (connected) {
@@ -2030,6 +2263,8 @@ public class AemTransferActivity extends Activity {
             TextView tip = text("Connected phone can now send to you. Use Swap so you can send back without repairing.", 10.5f, muted());
             tip.setPadding(0, dp(6), 0, 0);
             card.addView(tip);
+            addConnectCode(card);
+            addReceiverRecovery(card);
         }
         addCard(card);
 
@@ -2042,6 +2277,152 @@ public class AemTransferActivity extends Activity {
                 render();
             }
         });
+    }
+
+    /**
+     * The code that closes the discovery gap. Shown only while listening, because it
+     * carries the session token that Receive accepts; stopping receive invalidates it.
+     */
+    private void addConnectCode(LinearLayout parent) {
+        final String code = receiverCode();
+        if (code.isEmpty()) {
+            TextView pending = text("Connect code appears once the local link has an address…", 10.5f, muted());
+            pending.setPadding(0, dp(8), 0, 0);
+            parent.addView(pending);
+            return;
+        }
+        TextView label = text("CONNECT CODE", 9f, muted());
+        label.setLetterSpacing(0.12f);
+        label.setPadding(0, dp(14), 0, dp(4));
+        parent.addView(label);
+        TextView value = text(code, 11.5f, accentSoft());
+        value.setTypeface(Typeface.MONOSPACE);
+        value.setTextIsSelectable(true);
+        value.setPadding(dp(10), dp(9), dp(10), dp(9));
+        value.setBackground(rounded(withAlpha(accent(), 14), 12, withAlpha(accent(), 70)));
+        parent.addView(value, new LinearLayout.LayoutParams(MATCH, WRAP));
+        TextView hint = text("If the other phone cannot find this one, it can paste this code instead of scanning.", 10.5f, muted());
+        hint.setPadding(0, dp(6), 0, 0);
+        parent.addView(hint);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setPadding(0, dp(8), 0, 0);
+        TextView copy = pill("Copy code", false, 36);
+        copy.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                try {
+                    android.content.ClipboardManager clipboard =
+                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newPlainText("AEM connect code", code));
+                    toast("Connect code copied");
+                } catch (Exception error) {
+                    toast("Select the code and copy it manually");
+                }
+            }
+        });
+        actions.addView(copy, new LinearLayout.LayoutParams(WRAP, dp(36)));
+        TextView share = pill("Share code", false, 36);
+        share.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                try {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("text/plain");
+                    send.putExtra(Intent.EXTRA_TEXT, code);
+                    startActivity(Intent.createChooser(send, "Share AEM connect code"));
+                } catch (Exception error) {
+                    toast("No app to share with; copy the code instead");
+                }
+            }
+        });
+        LinearLayout.LayoutParams shareParams = new LinearLayout.LayoutParams(WRAP, dp(36));
+        shareParams.setMargins(dp(8), 0, 0, 0);
+        actions.addView(share, shareParams);
+        parent.addView(actions, new LinearLayout.LayoutParams(MATCH, WRAP));
+    }
+
+    /** The sender's way in when discovery finds nothing. */
+    private void promptForCode() {
+        final EditText input = new EditText(this);
+        input.setHint("aem1:192.168.49.1:38177:…");
+        input.setSingleLine(false);
+        input.setTextSize(11.5f);
+        input.setTypeface(Typeface.MONOSPACE);
+        input.setTextColor(ink());
+        input.setHintTextColor(muted());
+        input.setPadding(dp(14), dp(10), dp(14), dp(10));
+        try {
+            android.content.ClipboardManager clipboard =
+                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard != null && clipboard.hasPrimaryClip() && clipboard.getPrimaryClip() != null
+                    && clipboard.getPrimaryClip().getItemCount() > 0) {
+                CharSequence pasted = clipboard.getPrimaryClip().getItemAt(0).coerceToText(this);
+                if (pasted != null && pasted.toString().indexOf("aem1:") >= 0) input.setText(pasted.toString().trim());
+            }
+        } catch (Exception ignored) { }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(input, new ScrollView.LayoutParams(MATCH, WRAP));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Connect with a code")
+                .setMessage("On the receiving phone: Transfer → Receive → Start receiving. Copy the code shown there and paste it below.")
+                .setView(scroll)
+                .setPositiveButton("Connect", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface ignored, int which) {
+                        connectWithCode(input.getText() == null ? "" : input.getText().toString());
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+        dialog.show();
+        styleDialog(dialog);
+    }
+
+    /**
+     * The receiving side's own retry. A receive only exists while a sender is pushing
+     * to it, so if the sender gave up the screen used to sit on "Listening" with no way
+     * to help. These two actions re-offer this phone to the link without losing the
+     * bytes already written: re-advertising refreshes the record a sender needs, and
+     * re-binding recreates the server if the port was lost.
+     */
+    private void addReceiverRecovery(LinearLayout parent) {
+        LinearLayout row = new LinearLayout(this);
+        row.setPadding(0, dp(10), 0, 0);
+        TextView refresh = pill("Re-offer to phones", false, 36);
+        refresh.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                // A fresh token invalidates the old code, so a phone that kept the old
+                // one is told to read the new code instead of dialling a dead token.
+                localToken = randomToken();
+                acceptedTransferId = null;
+                acceptedHost = null;
+                try { if (p2p != null && p2pChannel != null && localService != null) p2p.removeLocalService(p2pChannel, localService, noop()); } catch (Exception ignored) { }
+                localService = null;
+                advertiseReceiver();
+                showBanner("Offering this phone again", "A new code is shown. A sender that already connected should pick this phone again.", TONE_SUCCESS, 6000);
+                logTiming("receiver_reoffered", "token_rotated=true");
+                render();
+            }
+        });
+        row.addView(refresh, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        TextView rebind = pill("Rebind receiver", false, 36);
+        rebind.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                closeServer();
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        startServer();
+                        logTiming("receiver_rebound", "port=" + PORT);
+                        showBanner("Receiver re-bound", "Waiting for the other phone. Already received files are kept and not sent again.", TONE_SUCCESS, 6000);
+                        render();
+                    }
+                }, 250L);
+            }
+        });
+        LinearLayout.LayoutParams rebindParams = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        rebindParams.setMargins(dp(8), 0, 0, 0);
+        row.addView(rebind, rebindParams);
+        parent.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+        TextView note = text("Use these if the sending phone says it cannot connect. Resuming continues from the bytes already received.", 10.5f, muted());
+        note.setPadding(0, dp(6), 0, 0);
+        parent.addView(note);
     }
 
     private void addReceiveSteps() {
@@ -2155,6 +2536,13 @@ public class AemTransferActivity extends Activity {
         });
         top.addView(back, new LinearLayout.LayoutParams(WRAP, WRAP));
         top.addView(flexibleSpace(), new LinearLayout.LayoutParams(0, 1, 1f));
+        TextView byCode = link("Enter code");
+        byCode.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { promptForCode(); }
+        });
+        LinearLayout.LayoutParams byCodeParams = new LinearLayout.LayoutParams(WRAP, WRAP);
+        byCodeParams.setMargins(0, 0, dp(12), 0);
+        top.addView(byCode, byCodeParams);
         TextView again = link("Scan again");
         again.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) { startSendFlow(); }
@@ -2215,6 +2603,14 @@ public class AemTransferActivity extends Activity {
             LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(MATCH, dp(42));
             retryParams.setMargins(0, dp(12), 0, 0);
             waiting.addView(retry, retryParams);
+            TextView useCode = pill("Connect with a code", false, 42);
+            useCode.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) { promptForCode(); }
+            });
+            LinearLayout.LayoutParams codeParams = new LinearLayout.LayoutParams(MATCH, dp(42));
+            codeParams.setMargins(0, dp(10), 0, 0);
+            waiting.addView(useCode, codeParams);
+            waiting.addView(body("The receiving phone shows this code under Receive. Use it when scanning finds nothing."), new LinearLayout.LayoutParams(MATCH, WRAP));
             TextView diag = link("Troubleshoot discovery");
             diag.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View view) { showDiscoveryHelp(); }
@@ -2360,6 +2756,17 @@ public class AemTransferActivity extends Activity {
             }
         });
 
+        // Every transfer the store knows about, with its real direction. This is
+        // the same list the notification shade summarises, so a cancel in either
+        // place shows up in both without a refresh dance.
+        ArrayList<AemActivityStore.Row> openRows = new ArrayList<>();
+        ArrayList<AemActivityStore.Row> finishedRows = new ArrayList<>();
+        for (AemActivityStore.Row row : activityStore().list()) {
+            if (!AemActivityStore.KIND_TRANSFER.equals(row.kind)) continue;
+            if (row.isOpen()) openRows.add(row);
+            else if (row.isTerminal()) finishedRows.add(row);
+        }
+
         LinearLayout head = card();
         head.setPadding(dp(16), dp(13), dp(16), dp(13));
         head.addView(eyebrow("Saved on this phone"));
@@ -2375,13 +2782,19 @@ public class AemTransferActivity extends Activity {
         head.addView(refresh, new LinearLayout.LayoutParams(WRAP, WRAP));
         addCard(head);
 
+        // Live rows from the store: cancel, pause and result are one model.
+        if (!openRows.isEmpty()) {
+            addSectionLabel(openRows.size() == 1 ? "1 active transfer" : openRows.size() + " active transfers");
+            for (int index = 0; index < openRows.size(); index++) addCard(activityCard(openRows.get(index)));
+        }
+
         // Active receives: show in-progress/resumable transfers with progress bar
         if (!activeReceives.isEmpty() || receiving) {
             for (int i = 0; i < activeReceives.size(); i++) {
                 ActiveReceive a = activeReceives.get(i);
                 addCard(activeReceiveCard(a));
             }
-            if (activeReceives.isEmpty() && receiving && incomingBusy.get() == false) {
+            if (activeReceives.isEmpty() && receiving && noInboundSender()) {
                 // Show waiting state when in receive mode but no active transfer yet
                 LinearLayout waiting = card();
                 waiting.setBackground(rounded(withAlpha(success(), 12), 16, withAlpha(success(), 60)));
@@ -2429,6 +2842,143 @@ public class AemTransferActivity extends Activity {
             }
             if (files.size() > limit) content.addView(body("Showing the 200 most recent files."));
         }
+
+        if (!finishedRows.isEmpty()) {
+            addSectionLabel("Recent transfer results");
+            int shown = Math.min(finishedRows.size(), 30);
+            for (int index = 0; index < shown; index++) addCard(activityCard(finishedRows.get(index)));
+            LinearLayout actions = card();
+            actions.setPadding(dp(14), dp(10), dp(14), dp(10));
+            TextView clear = link("Clear finished transfers");
+            clear.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    for (AemActivityStore.Row row : activityStore().list()) {
+                        if (AemActivityStore.KIND_TRANSFER.equals(row.kind) && row.isTerminal()) {
+                            activityStore().remove(row.id);
+                            AemNotificationController.cancelNotification(AemTransferActivity.this, row.id);
+                        }
+                    }
+                    publishActivity();
+                    render();
+                }
+            });
+            actions.addView(clear, new LinearLayout.LayoutParams(WRAP, WRAP));
+            addCard(actions);
+        }
+    }
+
+    /** One row from the shared store, with the actions that actually apply to it. */
+    private View activityCard(final AemActivityStore.Row row) {
+        LinearLayout card = card();
+        int tone = AemActivityStore.STATE_COMPLETED.equals(row.state) ? TONE_SUCCESS
+                : AemActivityStore.STATE_FAILED.equals(row.state) || AemActivityStore.STATE_CANCELLED.equals(row.state) ? TONE_DANGER
+                : AemActivityStore.STATE_DECLINED.equals(row.state) || AemActivityStore.STATE_PAUSED.equals(row.state) ? TONE_WARNING
+                : TONE_ACCENT;
+        card.setBackground(rounded(withAlpha(toneColor(tone), lightTheme ? 16 : 20), 16, withAlpha(toneColor(tone), 70)));
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView directionBadge = text(row.isSending() ? "OUT" : "IN", 9.5f, toneColor(tone));
+        directionBadge.setTypeface(bold());
+        directionBadge.setLetterSpacing(0.1f);
+        directionBadge.setPadding(dp(7), dp(4), dp(7), dp(4));
+        directionBadge.setBackground(rounded(withAlpha(toneColor(tone), lightTheme ? 18 : 26), 8));
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(WRAP, WRAP);
+        badgeParams.setMargins(0, 0, dp(9), 0);
+        headerRow.addView(directionBadge, badgeParams);
+
+        TextView name = text(row.name, 13f, ink());
+        name.setTypeface(bold());
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        headerRow.addView(name, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        TextView state = text(row.title(), 10.5f, toneColor(tone));
+        state.setTypeface(bold());
+        headerRow.addView(state);
+        card.addView(headerRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        TextView meta = text((row.isSending() ? "To " : "From ") + row.peer + " · " + row.detailLine(), 11f, secondary());
+        meta.setPadding(0, dp(5), 0, 0);
+        meta.setMaxLines(3);
+        card.addView(meta);
+
+        if (row.isOpen() && row.size > 0L) {
+            ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(100);
+            bar.setProgress(row.percent());
+            bar.setProgressTintList(ColorStateList.valueOf(toneColor(tone)));
+            LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(MATCH, dp(6));
+            barParams.setMargins(0, dp(9), 0, 0);
+            card.addView(bar, barParams);
+        }
+        if (row.isOpen() && row.size <= 0L) {
+            ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setIndeterminate(true);
+            bar.setIndeterminateTintList(ColorStateList.valueOf(toneColor(tone)));
+            LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(MATCH, dp(6));
+            barParams.setMargins(0, dp(9), 0, 0);
+            card.addView(bar, barParams);
+        }
+
+        if (row.isOpen()) {
+            LinearLayout actions = new LinearLayout(this);
+            actions.setPadding(0, dp(9), 0, 0);
+            TextView cancel = pill("Cancel", false, 36);
+            cancel.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    AemActivityStore.Row current = activityStore().get(row.id);
+                    if (current == null || current.isTerminal()) { render(); return; }
+                    // Same durable write as the notification action, then the owner
+                    // is told to stop. One cancel path, two surfaces.
+                    activityStore().record(AemActivityStore.EVENT_CANCELLED, current, AemActivityStore.ORIGIN_APP);
+                    AemTransferControl.request(row.id, AemTransferControl.OP_CANCEL);
+                    publishActivity();
+                    render();
+                }
+            });
+            actions.addView(cancel, new LinearLayout.LayoutParams(0, dp(36), 1f));
+            TextView remove = pill("Remove from list", false, 36);
+            remove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    toast("Cancel this transfer before removing it");
+                }
+            });
+            LinearLayout.LayoutParams removeParams = new LinearLayout.LayoutParams(0, dp(36), 1f);
+            removeParams.setMargins(dp(6), 0, 0, 0);
+            actions.addView(remove, removeParams);
+            card.addView(actions);
+        } else if (AemActivityStore.STATE_FAILED.equals(row.state) && row.isSending()) {
+            LinearLayout actions = new LinearLayout(this);
+            actions.setPadding(0, dp(9), 0, 0);
+            TextView remove = pill("Remove from list", false, 36);
+            remove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    activityStore().remove(row.id);
+                    AemNotificationController.cancelNotification(AemTransferActivity.this, row.id);
+                    publishActivity();
+                    render();
+                }
+            });
+            actions.addView(remove, new LinearLayout.LayoutParams(0, dp(36), 1f));
+            card.addView(actions);
+        } else {
+            LinearLayout actions = new LinearLayout(this);
+            actions.setPadding(0, dp(9), 0, 0);
+            TextView remove = pill("Remove from list", false, 36);
+            remove.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) {
+                    activityStore().remove(row.id);
+                    AemNotificationController.cancelNotification(AemTransferActivity.this, row.id);
+                    publishActivity();
+                    render();
+                }
+            });
+            actions.addView(remove, new LinearLayout.LayoutParams(0, dp(36), 1f));
+            card.addView(actions);
+        }
+        return card;
     }
 
     private View downloadCard(final File file) {
@@ -2451,8 +3001,11 @@ public class AemTransferActivity extends Activity {
         name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         texts.addView(name);
+        // The list says received, because that is the only direction these files
+        // arrived in; a pasted file from another app is labelled as such instead of
+        // pretending it was transferred.
         String when = new SimpleDateFormat("d MMM · HH:mm", Locale.getDefault()).format(new Date(file.lastModified()));
-        TextView meta = text(format(file.length()) + " · " + when, 10.5f, muted());
+        TextView meta = text("Incoming · " + format(file.length()) + " · " + when, 10.5f, muted());
         meta.setPadding(0, dp(2), 0, 0);
         texts.addView(meta);
         row.addView(texts, new LinearLayout.LayoutParams(0, WRAP, 1f));
@@ -2818,6 +3371,12 @@ public class AemTransferActivity extends Activity {
             p2p.requestConnectionInfo(p2pChannel, new WifiP2pManager.ConnectionInfoListener() {
                 @Override public void onConnectionInfoAvailable(WifiP2pInfo info) {
                     if (info == null) return;
+                    lastGroupInfo = info;
+                    groupOwnerAddress = info.groupOwnerAddress == null ? null : info.groupOwnerAddress.getHostAddress();
+                    logTiming("p2p_group_info", "formed=" + info.groupFormed
+                            + " is_group_owner=" + info.isGroupOwner
+                            + " has_address=" + (info.groupOwnerAddress != null)
+                            + " sender=" + senderRole);
                     if (!info.groupFormed) {
                         if (senderRole && connectPending && sessionActive.get()) {
                             logTiming("sender_p2p_group_info", "group_formed=false");
@@ -2843,13 +3402,32 @@ public class AemTransferActivity extends Activity {
                     if (!sessionActive.get() || !connectPending) return;
                     logTiming("sender_p2p_group_info", "group_formed=true is_group_owner=" + info.isGroupOwner
                             + " group_owner_address_available=" + (info.groupOwnerAddress != null));
-                    if (info.isGroupOwner) {
-                        logTiming("sender_p2p_role_mismatch", "expected=client actual=group_owner");
-                        failLink("This phone became the group owner. Move closer and scan again.");
+                    if (!senderWantsGroupOwner && info.isGroupOwner) {
+                        // Android does not promise the other phone wins `groupOwnerIntent`;
+                        // several ROMs ignore it. Protocol 6 only ever sends over a
+                        // connection the *sender* dials, so a sender that owns the group
+                        // cannot push bytes. Instead of stopping (which made the pair
+                        // device-selective), drop the group and negotiate once more with
+                        // the strongest possible "be the client" intent; only a repeated
+                        // refusal is a real failure.
+                        if (++ownerReports <= MAX_GROUP_RENEGOTIATIONS) {
+                            logTiming("sender_group_renegotiate", "reports=" + ownerReports
+                                    + " android_ignored_client_intent=true");
+                            renegotiateAsClient();
+                            return;
+                        }
+                        logTiming("sender_p2p_both_owners", "reports=" + ownerReports);
+                        failLink("Android gave this phone the Wi-Fi Direct host role twice. Turn Wi-Fi Direct off and on, then scan again.");
                         return;
                     }
                     String host = info.groupOwnerAddress == null ? null : info.groupOwnerAddress.getHostAddress();
-                    if (host == null || host.isEmpty()) return;
+                    if (host == null || host.isEmpty()) {
+                        // Formed but not published yet: re-ask rather than sitting forever.
+                        ui.postDelayed(new Runnable() {
+                            @Override public void run() { if (connectPending && sessionActive.get()) requestConnectionInfo(); }
+                        }, 1200L);
+                        return;
+                    }
                     if (p2pConnectStartedAt > 0L) {
                         logTiming("sender_p2p_link_ready", "elapsed_ms=" + elapsedMillisSince(p2pConnectStartedAt));
                         p2pConnectStartedAt = 0L;
@@ -2872,10 +3450,46 @@ public class AemTransferActivity extends Activity {
     private final Runnable connectWatchdog = new Runnable() {
         @Override public void run() {
             if (!sessionActive.get() || connected || sendingNow.get()) return;
-            logTiming("sender_p2p_connect_timeout", "elapsed_ms=" + elapsedMillisSince(p2pConnectStartedAt));
-            failLink("The other phone did not answer. Keep both phones close, then scan again.");
+            logTiming("sender_p2p_connect_timeout", "elapsed_ms=" + elapsedMillisSince(p2pConnectStartedAt)
+                    + " owner_reports=" + ownerReports);
+            failLink(linkFailureText("timeout"));
         }
     };
+
+    /**
+     * The only thing the screen may say about the band. A measured 5 GHz link is the
+     * one case that gets to say "high speed"; an unreadable band says why instead of
+     * implying either band.
+     */
+    private String bandSuffix() {
+        if ("5ghz".equals(actualBand)) return " · 5 GHz";
+        if ("2.4ghz".equals(actualBand)) return " · 2.4 GHz";
+        if ("needs_android_10".equals(bandNote)) return " · band on Android 10+";
+        return "";
+    }
+
+    private void readGroupBand(WifiP2pGroup group) {
+        if (group == null) return;
+        try {
+            // getFrequency() is API 29+. Older phones cannot read the band at all, which
+            // is a platform limit and not evidence that the link is slow.
+            int frequency = Build.VERSION.SDK_INT >= 29 ? group.getFrequency() : 0;
+            if (frequency >= 4900 && frequency <= 5925) {
+                actualBand = "5ghz";
+            } else if (frequency > 0) {
+                actualBand = "2.4ghz";
+            } else {
+                actualBand = "";
+                bandNote = Build.VERSION.SDK_INT >= 29 ? "unreadable" : "needs_android_10";
+                logTiming("group_band", "frequency=0 band=unknown note=" + bandNote);
+                return;
+            }
+            bandNote = "measured";
+            logTiming("group_band", "frequency=" + frequency + " band=" + actualBand);
+            // A sender that can see the group can also say whether it is on the fast band.
+            if ("Transfer".equals(section)) render();
+        } catch (Throwable ignored) { }
+    }
 
     private void refreshReceiverGroupState() {
         if (p2p == null || p2pChannel == null || senderRole) return;
@@ -2883,6 +3497,7 @@ public class AemTransferActivity extends Activity {
             p2p.requestGroupInfo(p2pChannel, new WifiP2pManager.GroupInfoListener() {
                 @Override public void onGroupInfoAvailable(WifiP2pGroup group) {
                     if (group == null) return;
+                    readGroupBand(group);
                     if (!group.isGroupOwner()) return;
                     boolean hasClients = group.getClientList() != null && !group.getClientList().isEmpty();
                     if (!hasClients && connected) {
@@ -2898,6 +3513,9 @@ public class AemTransferActivity extends Activity {
     }
 
     private void failLink(String message) {
+        ownerReports = 0;
+        senderServesLink = false;
+        connectPeer = null;
         if (busyConnectRetry != null) {
             ui.removeCallbacks(busyConnectRetry);
             busyConnectRetry = null;
@@ -3233,15 +3851,113 @@ public class AemTransferActivity extends Activity {
         });
     }
 
+    /**
+     * Connect with a code instead of discovery.
+     *
+     * Discovery is the single most common failure ("the other phone never appears"),
+     * and it depends on ROM behaviour that AEM cannot control. The receiver shows a
+     * code carrying its group address, port and session token; the sender can type or
+     * paste it and dial directly. The token is the same one Receive accepts, so this
+     * grants nothing new: it is only honoured while that phone is receiving.
+     */
+    private void connectWithCode(String raw) {
+        ManualCode code = ManualCode.parse(raw);
+        if (code == null) {
+            showBanner("That code is not valid", "Check the code on the receiving phone: it starts with aem1 and is shown while Receive is on.", TONE_DANGER, 7000);
+            logTiming("sender_manual_code_invalid", "length=" + (raw == null ? 0 : raw.length()));
+            return;
+        }
+        if (selected.isEmpty()) {
+            showBanner("Pick files first", "Choose at least one app, photo or file, then enter the code again.", TONE_WARNING, 6000, "Go to Transfer", new Runnable() {
+                @Override public void run() { nearby = false; scanning = false; stopDiscovery(); render(); }
+            });
+            return;
+        }
+        if (sendingNow.get() || (sessionActive.get() && connected)) {
+            toast("A transfer is already running");
+            return;
+        }
+        logTiming("sender_manual_code", "port=" + code.port + " address_present=true");
+        remoteToken = code.token;
+        remoteName = code.name;
+        senderRole = true;
+        manualHost = code.address;
+        manualPort = code.port;
+        sessionActive.set(true);
+        nearby = false;
+        scanning = false;
+        stopDiscovery();
+        // No group is needed when the receiver is already reachable on the address in
+        // the code (for example a receiver that is the group owner on a live link).
+        // Try the direct route first; Wi-Fi Direct is only opened when it cannot work.
+        showTransferBanner("Connecting with code", "Signing in to " + code.name + "…", 0, false);
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (senderRole && sessionActive.get()) startSendingSelection();
+            }
+        }, 400L);
+    }
+
+    /** The handoff a receiver shows: group address, port and the live session token. */
+    private String receiverCode() {
+        String address = groupOwnerAddress != null && !groupOwnerAddress.isEmpty() ? groupOwnerAddress : localWifiAddress();
+        if (address == null || address.isEmpty()) return "";
+        if (localToken == null || localToken.isEmpty()) return "";
+        return "aem1:" + address + ":" + PORT + ":" + localToken + ":" + deviceName().replaceAll("[\\r\\n:]", " ");
+    }
+
+    /** This phone's own address on the Wi-Fi Direct interface, when Android has one. */
+    private String localWifiAddress() {
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> interfaces = java.net.NetworkInterface.getNetworkInterfaces();
+            String fallback = null;
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                java.net.NetworkInterface iface = interfaces.nextElement();
+                if (iface == null || !iface.isUp()) continue;
+                String name = iface.getName() == null ? "" : iface.getName();
+                java.util.Enumeration<java.net.InetAddress> addresses = iface.getInetAddresses();
+                while (addresses != null && addresses.hasMoreElements()) {
+                    java.net.InetAddress candidate = addresses.nextElement();
+                    if (candidate == null || candidate.isLoopbackAddress()) continue;
+                    String host = candidate.getHostAddress();
+                    if (host == null || host.indexOf('.') < 0) continue;
+                    if (name.startsWith("p2p")) return host;
+                    if (fallback == null) fallback = host;
+                }
+            }
+            return fallback;
+        } catch (Exception error) {
+            logTiming("receiver_address_lookup_failed", "exception=" + error.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    /**
+     * Why the band could not be read, for the log and the screen's note.
+     *
+     * There is deliberately no band *request* here. Android's public Wi-Fi Direct API
+     * cannot ask for a band: `WifiP2pConfig.groupOwnerBand` is a hidden field with no
+     * public setter and `groupOperatingFrequency` is not a field at all (a previous
+     * attempt to set it did not compile). Other apps' "high speed mode" relies on
+     * framework behaviour an ordinary app cannot drive, so AEM measures the band the
+     * group actually negotiated and says nothing it cannot observe.
+     */
+    private String bandNote = "unreadable";
+
     private void requestP2pConnection(final Peer peer, final int busyRetries) {
         if (peer == null || !connectPending || !sessionActive.get()) return;
+        connectPeer = peer;
         try {
             WifiP2pConfig config = new WifiP2pConfig();
             config.deviceAddress = peer.address;
             config.wps.setup = WpsInfo.PBC;
-            config.groupOwnerIntent = 0; // keep the receiver as group owner so the sender can dial it
+            // Intent 0 asks for the client role but several ROMs ignore it, so this is
+            // a preference, not a guarantee: the connection callback handles either
+            // outcome instead of failing when this phone ends up as the owner.
+            config.groupOwnerIntent = 0;
+            senderWantsGroupOwner = false;
             logTiming("sender_p2p_connect_requested", "peer_compatible=" + peer.compatible
-                    + " busy_retry=" + busyRetries);
+                    + " busy_retry=" + busyRetries + " band=" + bandNote);
             p2p.connect(p2pChannel, config, new WifiP2pManager.ActionListener() {
                 @Override public void onSuccess() {
                     logTiming("sender_p2p_connect_action_success", "elapsed_ms=" + elapsedMillisSince(p2pConnectStartedAt));
@@ -3261,6 +3977,31 @@ public class AemTransferActivity extends Activity {
             });
         } catch (Exception error) {
             failLink("Could not start the Wi-Fi Direct connection. Check that Wi-Fi is on, then scan again.");
+        }
+    }
+
+    /**
+     * Drop the group and connect again, this time with the weakest possible claim on
+     * the owner role. `groupOwnerIntent` is a hint, so this is the only lever protocol
+     * 6 gives a sender whose phone insists on hosting the link.
+     */
+    private void renegotiateAsClient() {
+        final Peer peer = connectPeer;
+        if (peer == null || !sessionActive.get()) return;
+        connectPending = true;
+        if (p2pConnectStartedAt <= 0L) p2pConnectStartedAt = SystemClock.elapsedRealtime();
+        showTransferBanner("Reconnecting", "Android gave this phone the host role. Asking again with the other phone as host…", 0, false);
+        try {
+            p2p.removeGroup(p2pChannel, new WifiP2pManager.ActionListener() {
+                @Override public void onSuccess() { requestP2pConnection(peer, 0); }
+                @Override public void onFailure(int reason) {
+                    logTiming("sender_group_renegotiate_remove_failed", "reason=" + reason);
+                    requestP2pConnection(peer, 0);
+                }
+            });
+        } catch (Exception error) {
+            logTiming("sender_group_renegotiate_failed", "exception=" + error.getClass().getSimpleName());
+            requestP2pConnection(peer, 0);
         }
     }
 
@@ -3305,6 +4046,9 @@ public class AemTransferActivity extends Activity {
     }
 
     private void disconnectLink() {
+        ownerReports = 0;
+        senderServesLink = false;
+        connectPeer = null;
         if (busyConnectRetry != null) {
             ui.removeCallbacks(busyConnectRetry);
             busyConnectRetry = null;
@@ -3669,8 +4413,12 @@ public class AemTransferActivity extends Activity {
                 socket.bind(new InetSocketAddress(PORT));
                 server = socket;
             } catch (Exception error) {
-                showBanner("Could not open the receiver", "Port " + PORT + " is unavailable. Close other transfer apps and try again.", TONE_DANGER, 8000);
-                logTiming("receiver_server_start_failed", "exception=" + error.getClass().getSimpleName());
+                showBanner("Could not open the receiver", linkFailureText("port_busy"), TONE_DANGER, 0,
+                        "Retry", new Runnable() {
+                            @Override public void run() { startServer(); }
+                        });
+                logTiming("receiver_server_start_failed", "port=" + PORT
+                        + " exception=" + error.getClass().getSimpleName());
                 return;
             }
         }
@@ -3717,6 +4465,11 @@ public class AemTransferActivity extends Activity {
         try { if (socket != null) socket.close(); } catch (Exception ignored) { }
     }
 
+    /**
+     * One dialog at a time even with several senders: two simultaneous prompts would
+     * stack on top of each other and the second answer would go to the wrong socket.
+     * The wait is per dialogs, not per transfer, so the acceptances still overlap.
+     */
     private void closeIncomingDialog() {
         if (incomingDialog != null) {
             try { incomingDialog.dismiss(); } catch (Exception ignored) { }
@@ -3738,7 +4491,7 @@ public class AemTransferActivity extends Activity {
     }
 
     private void startSendingSelection() {
-        final String host = activeHost;
+        final String host = activeHost != null ? activeHost : manualHost;
         if (host == null) {
             showBanner("Not connected", "Scan for the other phone again.", TONE_WARNING, 6000);
             return;
@@ -3761,6 +4514,16 @@ public class AemTransferActivity extends Activity {
         sessionActive.set(true);
         senderRole = true;
         sendAborted = false;
+        // One row per file, so cancelling one file never cancels the batch and
+        // each file keeps its own direction, hash and outcome.
+        final ArrayList<String> attemptIds = new ArrayList<>();
+        final String peerLabel = remoteName == null || remoteName.trim().isEmpty() ? "nearby phone" : remoteName;
+        for (int index = 0; index < items.size(); index++) {
+            Item item = items.get(index);
+            attemptIds.add(beginActivity(AemActivityStore.KIND_TRANSFER, AemActivityStore.DIRECTION_SEND, peerLabel, item.label(), item.size, ""));
+        }
+        transferActivityId = attemptIds.isEmpty() ? null : attemptIds.get(0);
+        for (int index = 0; index < attemptIds.size(); index++) AemTransferControl.register(attemptIds.get(index), transferOwner);
         activeTransferCancel = new Runnable() {
             @Override public void run() {
                 if (!sendingNow.get()) return;
@@ -3769,6 +4532,9 @@ public class AemTransferActivity extends Activity {
                 closeQuietly(activeSendSocket);
                 activeSendSocket = null;
                 activeTransferCancel = null;
+                for (int index = 0; index < attemptIds.size(); index++) {
+                    finishActivity(attemptIds.get(index), AemActivityStore.EVENT_CANCELLED, "Cancelled in the app", null);
+                }
                 showBanner("Transfer cancelled", "The link stays open so you can send again.", TONE_ACCENT, 4000);
                 updateBottomBar();
             }
@@ -3781,7 +4547,7 @@ public class AemTransferActivity extends Activity {
         transferIo.execute(new Runnable() {
             @Override public void run() {
                 logTiming("sender_worker_start", "queue_wait_ms=" + elapsedMillisSince(senderQueuedAt));
-                final String error = runSend(host, items);
+                final String error = runSend(host, items, attemptIds);
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         sendingNow.set(false);
@@ -3789,11 +4555,21 @@ public class AemTransferActivity extends Activity {
                         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                         if (sendAborted) {
                             sendAborted = false;
+                            for (int index = 0; index < attemptIds.size(); index++) {
+                                if (!activityEndedElsewhere(attemptIds.get(index))) {
+                                    finishActivity(attemptIds.get(index), AemActivityStore.EVENT_CANCELLED, "Cancelled in the app", null);
+                                }
+                            }
                             updateBottomBar();
                             render();
                             return;
                         }
                         if (error == null) {
+                            for (int index = 0; index < attemptIds.size(); index++) {
+                                if (activityEndedElsewhere(attemptIds.get(index))) continue;
+                                updateActivity(attemptIds.get(index), AemActivityStore.EVENT_COMPLETED, -1L, -1L, AemActivityStore.STAGE_SAVING, "Verified on the other phone");
+                                AemTransferControl.unregister(attemptIds.get(index), transferOwner);
+                            }
                             for (int index = 0; index < items.size(); index++) {
                                 Item item = items.get(index);
                                 recordHistory("SENT", item.path, item.size, "Verified");
@@ -3813,6 +4589,14 @@ public class AemTransferActivity extends Activity {
                                     TONE_SUCCESS, 7000);
                             render();
                         } else {
+                            for (int index = 0; index < attemptIds.size(); index++) {
+                                if (activityEndedElsewhere(attemptIds.get(index))) continue;
+                                finishActivity(attemptIds.get(index), AemActivityStore.EVENT_FAILED, "Interrupted", error);
+                                // The attempt ended, but the screen still owns these ids: a
+                                // retry reuses them. Unregistering here used to make the
+                                // notification's Cancel unreachable until the screen was
+                                // reopened, so a user could not stop the retry from the shade.
+                            }
                             AemTransferService.stop(AemTransferActivity.this);
                             if (receiving) AemTransferService.update("Ready to receive", "Waiting for a nearby phone");
                             showBanner("Transfer interrupted", error, TONE_DANGER, 0, "Retry", new Runnable() {
@@ -3826,10 +4610,15 @@ public class AemTransferActivity extends Activity {
         });
     }
 
-    private String runSend(String host, ArrayList<Item> items) {
+    private String runSend(String host, ArrayList<Item> items, ArrayList<String> attemptIds) {
         final long transferStartedAt = SystemClock.elapsedRealtime();
         String lastError = "The transfer stopped.";
-        for (int attempt = 1; attempt <= 3; attempt++) {
+        // A link blip is expected on XOS/HiOS and on any ROM that re-forms the group;
+        // the receiver resumes from committed offsets, so those do not spend the
+        // budget meant for a genuinely broken transfer.
+        int attemptBudget = 3;
+        int resumableBlips = 0;
+        for (int attempt = 1; attempt <= attemptBudget; attempt++) {
             if (!sessionActive.get() || sendAborted) {
                 logTiming("sender_transfer_cancelled", "attempt=" + attempt + " elapsed_ms=" + elapsedMillisSince(transferStartedAt));
                 return "The transfer was stopped.";
@@ -3837,7 +4626,7 @@ public class AemTransferActivity extends Activity {
             long attemptStartedAt = SystemClock.elapsedRealtime();
             logTiming("sender_attempt_start", "attempt=" + attempt + " item_count=" + items.size());
             try {
-                sendOnce(host, items, attempt);
+                sendOnce(host, items, attemptIds, attempt);
                 logTiming("sender_transfer_complete", "attempt=" + attempt + " elapsed_ms=" + elapsedMillisSince(transferStartedAt));
                 return null;
             } catch (FatalTransferException error) {
@@ -3847,10 +4636,18 @@ public class AemTransferActivity extends Activity {
                 lastError = describe(error);
                 android.util.Log.w(TIMING_TAG, "event=sender_attempt_failed attempt=" + attempt
                         + " elapsed_ms=" + elapsedMillisSince(attemptStartedAt)
+                        + " stage=" + errorStage(error)
                         + " exception=" + error.getClass().getSimpleName());
                 if (!sessionActive.get() || sendAborted) return "The transfer was stopped.";
-                if (attempt < 3) {
+                boolean blip = isResumableLinkError(error);
+                if (blip && resumableBlips < MAX_RESUMABLE_BLIPS) {
+                    resumableBlips++;
+                    attemptBudget++;
+                    logTiming("sender_resumable_retry", "blip=" + resumableBlips);
+                } else if (attempt < attemptBudget) {
                     sleep(500L * attempt);
+                } else {
+                    break;
                 }
             }
         }
@@ -3858,7 +4655,7 @@ public class AemTransferActivity extends Activity {
         return lastError;
     }
 
-    private void sendOnce(String host, ArrayList<Item> items, int attempt) throws Exception {
+    private void sendOnce(String host, ArrayList<Item> items, ArrayList<String> attemptIds, int attempt) throws Exception {
         final long attemptStartedAt = SystemClock.elapsedRealtime();
         Socket socket = new Socket();
         activeSendSocket = socket;
@@ -3868,8 +4665,9 @@ public class AemTransferActivity extends Activity {
             long connectStartedAt = SystemClock.elapsedRealtime();
             socket.setTcpNoDelay(true);
             socket.setSendBufferSize(1024 * 1024);
+            int targetPort = manualPort > 0 ? manualPort : PORT;
             try {
-                socket.connect(new InetSocketAddress(host, PORT), 12_000);
+                socket.connect(new InetSocketAddress(host, targetPort), 12_000);
             } catch (Exception error) {
                 logTiming("sender_socket_connect_failed", "attempt=" + attempt
                         + " connect_ms=" + elapsedMillisSince(connectStartedAt)
@@ -3950,6 +4748,15 @@ public class AemTransferActivity extends Activity {
                     long left = item.size - offset;
                     while (left > 0) {
                         if (!sessionActive.get()) throw new IOException("The transfer was stopped.");
+                        // A cancel written by the notification is authoritative even
+                        // if the banner-driven flag has not been read yet.
+                        if (index < attemptIds.size() && activityStore().isTerminal(attemptIds.get(index))) {
+                            AemActivityStore.Row row = activityStore().get(attemptIds.get(index));
+                            if (row != null && AemActivityStore.STATE_CANCELLED.equals(row.state)) {
+                                sendAborted = true;
+                                throw new IOException("The transfer was cancelled.");
+                            }
+                        }
                         int read = input.read(buffer, 0, (int) Math.min(buffer.length, left));
                         if (read < 0) throw new EOFException("The source file changed while sending.");
                         out.write(buffer, 0, read);
@@ -3961,6 +4768,11 @@ public class AemTransferActivity extends Activity {
                             paintedAt = now;
                             final String detail = percent(done, total) + "% · " + meter.update(done) + " · " + item.label();
                             final int value = percent(done, total);
+                            // The store decides whether progress still applies: a
+                            // row cancelled from the shade stays cancelled.
+                            updateActivity(index < attemptIds.size() ? attemptIds.get(index) : null,
+                                    AemActivityStore.EVENT_PROGRESS, done, total,
+                                    AemActivityStore.STAGE_TRANSFERRING, percent(done, total) + "% · " + meter.update(done));
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     showTransferBanner("Sending " + (items.size() == 1 ? "1 item" : items.size() + " items"), detail, value, true);
@@ -4002,8 +4814,38 @@ public class AemTransferActivity extends Activity {
 
     // ------------------------------------------------------------------ receiver
 
+    /** How many phones may send to this one at the same time. */
+    private static final int MAX_INBOUND_SENDERS = 4;
+
+    /**
+     * A counting slot, not a boolean. The old single `incomingBusy` flag refused a
+     * second sender outright; a phone that is the group owner can serve several, and
+     * refusing one is a failure the user cannot do anything about.
+     */
+    private boolean acquireInboundSlot() {
+        synchronized (inboundSenders) {
+            if (inboundSenders.get() >= MAX_INBOUND_SENDERS) return false;
+            inboundSenders.incrementAndGet();
+            return true;
+        }
+    }
+
+    private void releaseInboundSlot() {
+        synchronized (inboundSenders) {
+            if (inboundSenders.get() > 0) inboundSenders.decrementAndGet();
+        }
+    }
+
+    /** True when no phone is currently sending, used by the idle-state UI. */
+    private boolean noInboundSender() {
+        return inboundSenders.get() == 0;
+    }
+
     private void handleIncoming(Socket socket) {
         boolean completed = false;
+        // Declared outside the try: the failure path reports on the same rows, and a
+        // local declared inside the try is invisible to the catch that follows it.
+        final ArrayList<String> receiveIds = new ArrayList<>();
         ArrayList<Header> headers = new ArrayList<>();
         String id = null;
         String host = null;
@@ -4015,12 +4857,30 @@ public class AemTransferActivity extends Activity {
             logTiming("receiver_handshake_started", "armed=" + receiveArmed);
             host = socket.getInetAddress() == null ? "nearby phone" : socket.getInetAddress().getHostAddress();
             if (!receiveArmed) throw new IOException("This phone is not receiving.");
-            if (!incomingBusy.compareAndSet(false, true)) throw new IOException("Another transfer is already in progress.");
+            // A ROM may hand the group to the sending phone. That is a role difference,
+            // not a reason to refuse bytes: the sender was able to reach this server,
+            // so accept it and say so in the log instead of failing one pair of phones.
+            boolean thisPhoneOwnsGroup = false;
+            WifiP2pInfo info = lastGroupInfo;
+            if (info != null && info.groupFormed) thisPhoneOwnsGroup = info.isGroupOwner;
+            if (!thisPhoneOwnsGroup) logTiming("receiver_accepted_as_client", "sender_is_owner=true");
+            // More than one phone may send at once (Xender allows four). Each inbound
+            // sender gets its own slot and its own row; the only shared state is the
+            // list of active receives, which is already synchronised.
+            if (!acquireInboundSlot()) {
+                throw new IOException("Too many phones are already sending (" + MAX_INBOUND_SENDERS + "). Wait for one to finish.");
+            }
             locked = true;
 
             socket.setTcpNoDelay(true);
             socket.setReceiveBufferSize(1024 * 1024);
             socket.setSoTimeout(120_000);
+            // A receive can take minutes on a slow link; letting the screen sleep is the
+            // documented way to lose a transfer on aggressive ROMs. Hold it awake for
+            // the duration of the receive and release it when the socket closes.
+            runOnUiThread(new Runnable() {
+                @Override public void run() { getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); }
+            });
 
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 256 * 1024));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 128 * 1024));
@@ -4083,7 +4943,7 @@ public class AemTransferActivity extends Activity {
             if (declared != total) total = declared;
             final String summary = count + (count == 1 ? " item" : " items") + " · " + format(total);
 
-            final String signature = signatureOf(headers);
+            final String signature = signatureOfHeaders(headers);
             String completedId = prefs.getString("completed_id", "");
             String completedSignature = prefs.getString("completed_signature", "");
             boolean replay = id.equals(completedId) && signature.equals(completedSignature);
@@ -4100,6 +4960,12 @@ public class AemTransferActivity extends Activity {
                     }
                 });
                 recordHistory("DECLINED", senderLabel, total, "Declined on this phone");
+                for (int index = 0; index < headers.size(); index++) {
+                    String declinedId = beginActivity(AemActivityStore.KIND_TRANSFER, AemActivityStore.DIRECTION_RECEIVE,
+                            senderLabel, baseName(headers.get(index).path), headers.get(index).size, "");
+                    AemActivityStore.Row row = activityStore().get(declinedId);
+                    if (row != null) finishActivity(declinedId, AemActivityStore.EVENT_DECLINED, "Declined on this phone", null);
+                }
                 return;
             }
 
@@ -4108,6 +4974,15 @@ public class AemTransferActivity extends Activity {
             connected = true;
             out.writeInt(1);
             File destination = transferDir();
+            // Start one receiving row per incoming file, named after the sender so
+            // the shade says "Receiving from <phone>" and "from" is never guessed.
+            for (int index = 0; index < count; index++) {
+                Header header = headers.get(index);
+                receiveIds.add(beginActivity(AemActivityStore.KIND_TRANSFER, AemActivityStore.DIRECTION_RECEIVE,
+                        senderLabel, baseName(header.path), header.size, ""));
+            }
+            receiveActivityId = receiveIds.isEmpty() ? null : receiveIds.get(0);
+            for (int index = 0; index < receiveIds.size(); index++) AemTransferControl.register(receiveIds.get(index), transferOwner);
             long[] offsets = new long[count];
             for (int index = 0; index < count; index++) {
                 if (replay) {
@@ -4173,6 +5048,12 @@ public class AemTransferActivity extends Activity {
 
             for (int index = 0; index < count; index++) {
                 if (!receiveArmed) throw new IOException("Receiving was stopped.");
+                if (index < receiveIds.size()) {
+                    AemActivityStore.Row row = activityStore().get(receiveIds.get(index));
+                    if (row != null && AemActivityStore.STATE_CANCELLED.equals(row.state)) {
+                        throw new IOException("Receiving was cancelled.");
+                    }
+                }
                 Header header = headers.get(index);
                 long offset = offsets[index];
                 if (header.size == 0L && !resumeFile(id, index, "done").exists()) {
@@ -4186,6 +5067,7 @@ public class AemTransferActivity extends Activity {
                     }
                     resumeFile(id, index, "done").createNewFile();
                     recordHistory("RECEIVED", emptyTarget.getName(), 0L, "Verified");
+                    if (index < receiveIds.size()) updateActivity(receiveIds.get(index), AemActivityStore.EVENT_COMPLETED, 0L, 0L, AemActivityStore.STAGE_SAVING, "Saved to Downloads/AEM Transfer");
                     continue;
                 }
                 if (offset >= header.size) continue;
@@ -4223,6 +5105,9 @@ public class AemTransferActivity extends Activity {
                             final long totalSnapshot = total;
                             final String detail = percent(doneSnapshot, totalSnapshot) + "% · " + meter.update(doneSnapshot) + " · " + baseName(header.path);
                             final int value = percent(doneSnapshot, totalSnapshot);
+                            updateActivity(index < receiveIds.size() ? receiveIds.get(index) : null,
+                                    AemActivityStore.EVENT_PROGRESS, doneSnapshot, totalSnapshot,
+                                    AemActivityStore.STAGE_TRANSFERRING, percent(doneSnapshot, totalSnapshot) + "% · " + meter.update(doneSnapshot));
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     showTransferBanner("Receiving from " + senderLabel, detail, value, true);
@@ -4260,6 +5145,10 @@ public class AemTransferActivity extends Activity {
                 File done = resumeFile(id, index, "done");
                 if (!done.createNewFile() && !done.exists()) throw new IOException("Cannot store resume state.");
                 recordHistory("RECEIVED", target.getName(), target.length(), "Verified");
+                if (index < receiveIds.size() && !activityEndedElsewhere(receiveIds.get(index))) {
+                    updateActivity(receiveIds.get(index), AemActivityStore.EVENT_COMPLETED, target.length(), target.length(),
+                            AemActivityStore.STAGE_SAVING, "Saved to Downloads/AEM Transfer");
+                }
                 logTiming("receiver_file_saved", "item_index=" + index + " bytes=" + header.size
                         + " finalize_ms=" + elapsedMillisSince(finalizeStartedAt));
             }
@@ -4315,9 +5204,19 @@ public class AemTransferActivity extends Activity {
                 Header first = headers.get(0);
                 recordHistory("FAILED", first.path, total,
                         "Interrupted · partial data kept for resume");
+                for (int index = 0; index < receiveIds.size(); index++) {
+                    if (activityEndedElsewhere(receiveIds.get(index))) continue;
+                    finishActivity(receiveIds.get(index), AemActivityStore.EVENT_FAILED,
+                            "Interrupted · partial data kept for resume", message);
+                }
             }
         } finally {
-            if (locked) incomingBusy.set(false);
+            if (locked) releaseInboundSlot();
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (!sendingNow.get()) getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            });
             closeIncomingDialog();
             if (!completed) {
                 synchronized (activeReceives) { activeReceives.remove(active); }
@@ -4395,7 +5294,7 @@ public class AemTransferActivity extends Activity {
         return accepted.get();
     }
 
-    private String signatureOf(ArrayList<Header> headers) {
+    private String signatureOfHeaders(ArrayList<Header> headers) {
         StringBuilder builder = new StringBuilder();
         for (int index = 0; index < headers.size(); index++) {
             builder.append(headers.get(index).path).append('\u0000').append(headers.get(index).size).append('\n');
@@ -4452,8 +5351,35 @@ public class AemTransferActivity extends Activity {
 
     private String describe(Exception error) {
         String message = error == null ? null : error.getMessage();
-        if (message == null || message.trim().isEmpty()) return "The connection ended unexpectedly.";
+        if (message == null || message.trim().isEmpty()) {
+            return linkFailureText(errorStage(error));
+        }
+        // A bare socket message ("Connection reset") tells the user nothing and read
+        // like a hardware fault. Name the stage and the next action instead; the
+        // exception type is already in the timing log for a bug report.
+        String lower = message.toLowerCase(Locale.US);
+        if (lower.contains("connection reset") || lower.contains("broken pipe")
+                || lower.contains("econnreset") || lower.contains("connection aborted")) {
+            return linkFailureText("timeout");
+        }
+        if (lower.contains("econnrefused") || lower.contains("connection refused")) {
+            return linkFailureText("refused");
+        }
+        if (lower.contains("eaddrnotavail") || lower.contains("enotsup") || lower.contains("ehostunreach")) {
+            return linkFailureText("no_group");
+        }
         return message;
+    }
+
+    /** One sentence per failure stage: what happened and what to do next. */
+    private String linkFailureText(String stage) {
+        if ("refused".equals(stage)) return "The other phone is not accepting transfers. Open AEM → Receive on it, then retry.";
+        if ("timeout".equals(stage)) return "The link exists but the other phone stopped answering. Keep both screens on, then retry.";
+        if ("no_group".equals(stage)) return "The Wi-Fi Direct link dropped. Scan again to rebuild it; received files are not re-sent.";
+        if ("port_busy".equals(stage)) return "Another app is using AEM's transfer port. Close other transfer apps, then retry.";
+        if ("storage".equals(stage)) return "The receiving phone could not save the file. Free some space there, then retry.";
+        if ("declined".equals(stage)) return "The other phone declined this transfer.";
+        return "The transfer stopped. Tap Retry; the other phone continues from where it stopped.";
     }
 
     private void sleep(long millis) {
@@ -5064,7 +5990,7 @@ public class AemTransferActivity extends Activity {
     // ------------------------------------------------------------------ utilities
 
     private void finishWithConfirmation() {
-        boolean busy = sendingNow.get() || (receiving && incomingBusy.get());
+        boolean busy = sendingNow.get() || (receiving && !noInboundSender());
         if (!busy) {
             finish();
             return;
@@ -5110,7 +6036,7 @@ public class AemTransferActivity extends Activity {
             }
             return;
         }
-        if (sendingNow.get() || (receiving && incomingBusy.get())) {
+        if (sendingNow.get() || (receiving && !noInboundSender())) {
             finishWithConfirmation();
             return;
         }

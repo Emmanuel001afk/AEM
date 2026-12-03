@@ -1,3 +1,118 @@
+# Xender parity: closing the audit's gaps — 2026-12-01
+
+The Xender comparison (`docs/transfer-reliability.md`) first scored **0.68** with three items *missing*. That was the
+honest number at the time, and the gaps were real, not documentation gaps. They are now implemented:
+
+- **Manual/QR fallback** — a receiving phone renders an `aem1:<address>:<port>:<token>:<name>` code with Copy/Share;
+  the sender can paste or type it and dial directly, discovery not required. `src/domain/manualConnect.ts` (mirrored in
+  `electron/transfer/manualConnect.ts`) owns the grammar and rejects a short/invalid address, a port below 1024 or above
+  65535, a bad version, an empty token, `0.0.0.0` and `255.255.255.255`, and tolerates scanner prefixes from a copied
+  share sheet. `native/ManualCode.java` mirrors the same rules for the Android side; `tests/manual-connect.test.mjs`
+  pins both. There is deliberately **no camera scanner** — the code is short and typing it avoids a camera permission.
+- **5 GHz band** — reported, not requested. The first version of this work set `WifiP2pConfig.groupOperatingFrequency`
+  to 5180 MHz; the pull request's Android build proved that field does not exist, and AOSP confirms `groupOwnerBand` is
+  hidden with no public setter, so a band *cannot* be requested through the public Wi-Fi Direct API. The claim was
+  removed rather than softened. What remains is `readGroupBand()` + `bandSuffix()`: read `WifiP2pGroup.getFrequency()`
+  on API 29+, show "5 GHz" / "2.4 GHz" for what was actually negotiated, never say "high speed" for a link nobody saw
+  on 5 GHz, and say "band on Android 10+" when the platform cannot report it. That is why this row stays **partial**:
+  matching Xender's high-speed mode needs a capability the public API does not expose to an ordinary app.
+- **Concurrent senders** — `MAX_INBOUND_SENDERS = 4`, each sender gets its own slot, row and socket; the accept dialog
+  is serialized so two prompts cannot stack, but the transfer sessions do overlap. The old single `incomingBusy` flag
+  that made a second phone get "another transfer is already in progress" is gone.
+- **Screen-off receive** — the receive path now holds `FLAG_KEEP_SCREEN_ON` for the session and releases it in a
+  `finally`, instead of only a send holding it.
+- **Receiver-side recovery** — the receive screen gained "Re-offer to phones" (rotates the live token and
+  re-advertises, so a stale code cannot be dialled) and "Rebind receiver" (recreates the server socket). Committed
+  bytes are kept, so the next sender resumes rather than restarting.
+- **Large batches** stays **partial** on purpose: 2000-item cap, per-file streamed rows and per-file resume exist, but
+  nobody has measured a 500-small-file or 10 GB run on hardware. It is a measurement gap, and it is recorded as one.
+
+**Score now 0.93 — 12 covered, 2 partial, 0 missing.** `tests/transfer-parity.test.mjs` refuses to let the score fall
+below 0.90, refuses any row regressing to *missing*, and now also checks that the numbers and the requirement list in
+`docs/transfer-reliability.md` match `REQUIREMENTS` — the document cannot drift away from the code that justifies it.
+
+**Verification.** `typecheck`, `typecheck:electron`, `verify`, `test:unit` **158 tests**, `check-native-java.py`
+(13 sources / 45 types / 432 methods, every cross-file call resolves) pass. **Not** verified on hardware: the band a
+real pair actually negotiates, four senders at once, and a receive with the screen off are exactly the three things a
+device run should attack first.
+
+**What the compiler caught.** None of the above had ever been through `javac`, because the Android job only runs on a
+pull request. Opening one produced eight real errors, five of them pre-existing on `main`: `ManualCode.java` was never
+copied into the Capacitor project; `AemTransferActivity` and `AemInstallerPlugin` called `reject(String, null)` where
+`reject(String, String)` and `reject(String, Exception)` are both applicable; `AemTransferService` declared
+`onStartCommand` twice; `handleIncoming` shadowed `id`; a value used inside a `Runnable` had its declaration outside
+that scope; `Notification.Builder.setSilent` is a `NotificationCompat` method; and the band field above did not exist.
+All are fixed, and `scripts/check-native-java.py` now also rejects the two shapes that are cheap to detect without a
+compiler (ambiguous `null` overloads, non-existent framework fields, methods declared twice in one class).
+
+---
+
+# Transfer link: removing the device selectivity — 2026-12-01
+
+The Wi-Fi Direct transfer was device- and direction-selective for a structural reason, not a radio one. The sender
+asked for the client role with `groupOwnerIntent = 0` and then treated `info.isGroupOwner == true` as a fatal "role
+mismatch" and tore the link down. `groupOwnerIntent` is a *hint*: Samsung, LG and some XOS/HiOS builds ignore it or
+renegotiate, and the framework may legitimately hand the group to the sending phone. On those pairs the transfer
+worked one way and failed the other, and the banner blamed distance.
+
+Now (`src/domain/linkFailure.ts`, mirrored in `electron/transfer/linkFailure.ts`, pinned by
+`tests/link-failure.test.mjs`):
+
+- a formed group with no published address is **re-requested** instead of being treated as a failure;
+- a sender that Android made the owner **renegotiates the group** with the strongest client claim, twice, before
+  failing (`sender_group_renegotiate`); protocol 6 still only carries bytes over a connection the sender dials, so this
+  is the only honest lever and a repeated refusal is reported as a retryable stop, never a stuck screen;
+- a receiver **accepts** an incoming connection even when the sender owns the group (`receiver_accepted_as_client`);
+- a dropped link is retried as a **resume** (`sender_resumable_retry`, two extra attempts) instead of spending the
+  three-attempt budget meant for a genuinely broken transfer — the receiver keeps committed offsets, so nothing is
+  re-sent;
+- a send attempt no longer unregisters its notification control owner, so Cancel/Retry stay reachable from the shade
+  after a failure;
+- failures name the stage (refused / timeout / link dropped / port busy / storage / declined) with an action, and
+  `p2p_group_info` logs the role, address availability and side so a device-specific failure can be identified from
+  `adb logcat -s AEM_TRANSFER_TIMING:I`.
+
+**Verification.** `npm run typecheck`, `typecheck:electron`, `build`, `verify` (which now guards the role/retry rules),
+`test:unit` **143 tests** and `python3 scripts/check-native-java.py` pass. **Not** verified on hardware: a pair where a
+ROM forces the sender to be the group owner, the renegotiation on XOS/HiOS, and a resume after a real link drop.
+
+---
+
+# Android background downloads & one transfer row — 2026-12-01
+
+Downloads and file transfers now have **one durable row** (`native/AemActivityStore.java`, mirrored by
+`src/domain/activity.ts`) that the notification shade, the foreground service and the in-app list all read. A cancel
+in the shade and a cancel in the app write the same terminal row *before* the socket is closed, so a download thread
+that was a millisecond from reporting success reports `cancelled` instead; a completion that arrives after a cancel
+is refused, not merged. Direction (`Incoming`/`Outgoing`) and kind (`transfer`/`download`) belong to the row and can
+never be re-guessed from a later callback. `AemNotificationController` only offers Pause/Resume for downloads — a
+Wi-Fi Direct transfer has no pause frame, so it gets Cancel only rather than a button that does nothing.
+
+**Background downloads.** Starting a download now starts `AemTransferService` *before* the first byte is requested
+(data-sync foreground service, `POST_NOTIFICATIONS` declared), and the worker holds a partial wake lock for its whole
+life, released on every exit path. Socket reads time out after 90 s so a radio that slept mid-body cannot pin the CPU
+on a dead connection; the `.part` file stays and the next attempt resumes with `Range`. If Android refuses the
+foreground service, the app says so (`downloadWarning`) instead of silently downloading something the OS may freeze.
+A paused row is still open, so the service and wake lock are not released when bytes stop.
+
+**App install still needs one tap.** The APK download, hash check and the `PackageInstaller` session all run in the
+background, but Android only shows the install confirmation when the user taps it — that is the platform's consent
+model for `REQUEST_INSTALL_PACKAGES`, not a missing feature. `InstallResultReceiver` and the system-install monitor
+write the real outcome into the row, so a result that lands while AEM is dead is still shown correctly on return.
+
+**In-app organisation.** The Transfers panel groups rows into Now / Needs attention / Finished, groups them by peer
+or app, shows the IN/OUT direction badge, and offers per-row Cancel (live) or Remove (terminal) plus "Clear finished".
+`src/services/notifications/activity.ts` holds those rules and is covered by `tests/notifications-activity.test.mjs`.
+
+**Verification.** `npm run typecheck`, `npm run typecheck:electron`, `npm run build:renderer`, `npm run test:unit`
+(126 tests) and `python3 scripts/check-native-java.py` pass. The Java cannot be compiled in this environment (no
+`javac`); CI runs `bash scripts/test-native-java.sh` (real `javac` + the store tests) plus the cross-file reference
+check, and Gradle compiles the Android classes. **Not** verified on hardware: a multi-GB download through a screen-off
+doze window, a phone call interrupting the transfer, the shade action buttons, and the installer confirmation while
+the app is backgrounded.
+
+---
+
 # AEM PC ↔ PC transfer (`aem-peer/1`) — 2026-11-20
 
 A separately versioned desktop-to-desktop channel now exists: two AEM Store installs pair over the LAN with a

@@ -2,7 +2,7 @@ name: AEM Store Combined Release
 
 on:
   push:
-    branches: [main, arena/2c90229b-aem]
+    branches: [main, arena/2c90229b-aem, arena/c1395c4b-aem]
   pull_request:
     branches: [main]
   workflow_dispatch:
