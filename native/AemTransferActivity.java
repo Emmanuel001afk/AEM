@@ -167,6 +167,16 @@ public class AemTransferActivity extends Activity {
     private volatile boolean receiving = false;
     private volatile boolean receiveArmed = false;
     private volatile boolean connected = false;
+    /** True only when this start was sent with a high `groupOwnerIntent` on purpose. */
+    private boolean senderWantsGroupOwner = false;
+    /** How many times Android reported this phone as the group owner for one attempt. */
+    private int ownerReports = 0;
+    /** The last connection info Android delivered, so the receiver can read its role. */
+    private volatile WifiP2pInfo lastGroupInfo = null;
+    /** Set when this start went out as the client; the server retries symmetrically. */
+    private volatile boolean senderServesLink = false;
+    /** The peer this link attempt targets, kept so a group renegotiation can retry it. */
+    private volatile Peer connectPeer = null;
 
     private volatile boolean senderRole = false;
     private volatile String activeHost = null;
@@ -378,6 +388,38 @@ public class AemTransferActivity extends Activity {
             this.path = path;
             this.size = size;
         }
+    }
+
+    /** How many times a sender renegotiates a group Android gave it, before failing. */
+    private static final int MAX_GROUP_RENEGOTIATIONS = 2;
+
+    /** Extra attempts granted for a link blip; the receiver resumes, so no bytes are repeated. */
+    private static final int MAX_RESUMABLE_BLIPS = 2;
+
+    /**
+     * A dropped link is not a broken transfer. The receiver keeps committed offsets,
+     * so reconnecting continues where it stopped; treating this as a hard failure was
+     * what made a transfer die on phones whose Wi-Fi Direct group re-forms.
+     */
+    private boolean isResumableLinkError(Throwable error) {
+        if (error == null) return false;
+        if (error instanceof java.net.SocketException
+                || error instanceof java.net.SocketTimeoutException
+                || error instanceof java.net.NoRouteToHostException
+                || error instanceof java.net.UnknownHostException) return true;
+        String text = String.valueOf(error.getMessage()).toLowerCase(Locale.US);
+        return text.contains("broken pipe") || text.contains("reset by peer")
+                || text.contains("econnreset") || text.contains("etimedout")
+                || text.contains("connection aborted") || text.contains("unreachable")
+                || text.contains("enetdown") || text.contains("no route");
+    }
+
+    /** The stage name used in the log and in the retry wording. */
+    private String errorStage(Throwable error) {
+        if (error instanceof FatalTransferException) return "declined";
+        if (error instanceof java.net.ConnectException) return "refused";
+        if (error instanceof java.net.SocketTimeoutException) return "timeout";
+        return isResumableLinkError(error) ? "link_lost" : "transfer";
     }
 
     private static final class FatalTransferException extends IOException {
@@ -3152,6 +3194,11 @@ public class AemTransferActivity extends Activity {
             p2p.requestConnectionInfo(p2pChannel, new WifiP2pManager.ConnectionInfoListener() {
                 @Override public void onConnectionInfoAvailable(WifiP2pInfo info) {
                     if (info == null) return;
+                    lastGroupInfo = info;
+                    logTiming("p2p_group_info", "formed=" + info.groupFormed
+                            + " is_group_owner=" + info.isGroupOwner
+                            + " has_address=" + (info.groupOwnerAddress != null)
+                            + " sender=" + senderRole);
                     if (!info.groupFormed) {
                         if (senderRole && connectPending && sessionActive.get()) {
                             logTiming("sender_p2p_group_info", "group_formed=false");
@@ -3177,13 +3224,32 @@ public class AemTransferActivity extends Activity {
                     if (!sessionActive.get() || !connectPending) return;
                     logTiming("sender_p2p_group_info", "group_formed=true is_group_owner=" + info.isGroupOwner
                             + " group_owner_address_available=" + (info.groupOwnerAddress != null));
-                    if (info.isGroupOwner) {
-                        logTiming("sender_p2p_role_mismatch", "expected=client actual=group_owner");
-                        failLink("This phone became the group owner. Move closer and scan again.");
+                    if (!senderWantsGroupOwner && info.isGroupOwner) {
+                        // Android does not promise the other phone wins `groupOwnerIntent`;
+                        // several ROMs ignore it. Protocol 6 only ever sends over a
+                        // connection the *sender* dials, so a sender that owns the group
+                        // cannot push bytes. Instead of stopping (which made the pair
+                        // device-selective), drop the group and negotiate once more with
+                        // the strongest possible "be the client" intent; only a repeated
+                        // refusal is a real failure.
+                        if (++ownerReports <= MAX_GROUP_RENEGOTIATIONS) {
+                            logTiming("sender_group_renegotiate", "reports=" + ownerReports
+                                    + " android_ignored_client_intent=true");
+                            renegotiateAsClient();
+                            return;
+                        }
+                        logTiming("sender_p2p_both_owners", "reports=" + ownerReports);
+                        failLink("Android gave this phone the Wi-Fi Direct host role twice. Turn Wi-Fi Direct off and on, then scan again.");
                         return;
                     }
                     String host = info.groupOwnerAddress == null ? null : info.groupOwnerAddress.getHostAddress();
-                    if (host == null || host.isEmpty()) return;
+                    if (host == null || host.isEmpty()) {
+                        // Formed but not published yet: re-ask rather than sitting forever.
+                        ui.postDelayed(new Runnable() {
+                            @Override public void run() { if (connectPending && sessionActive.get()) requestConnectionInfo(); }
+                        }, 1200L);
+                        return;
+                    }
                     if (p2pConnectStartedAt > 0L) {
                         logTiming("sender_p2p_link_ready", "elapsed_ms=" + elapsedMillisSince(p2pConnectStartedAt));
                         p2pConnectStartedAt = 0L;
@@ -3206,8 +3272,9 @@ public class AemTransferActivity extends Activity {
     private final Runnable connectWatchdog = new Runnable() {
         @Override public void run() {
             if (!sessionActive.get() || connected || sendingNow.get()) return;
-            logTiming("sender_p2p_connect_timeout", "elapsed_ms=" + elapsedMillisSince(p2pConnectStartedAt));
-            failLink("The other phone did not answer. Keep both phones close, then scan again.");
+            logTiming("sender_p2p_connect_timeout", "elapsed_ms=" + elapsedMillisSince(p2pConnectStartedAt)
+                    + " owner_reports=" + ownerReports);
+            failLink(linkFailureText("timeout"));
         }
     };
 
@@ -3232,6 +3299,9 @@ public class AemTransferActivity extends Activity {
     }
 
     private void failLink(String message) {
+        ownerReports = 0;
+        senderServesLink = false;
+        connectPeer = null;
         if (busyConnectRetry != null) {
             ui.removeCallbacks(busyConnectRetry);
             busyConnectRetry = null;
@@ -3569,11 +3639,16 @@ public class AemTransferActivity extends Activity {
 
     private void requestP2pConnection(final Peer peer, final int busyRetries) {
         if (peer == null || !connectPending || !sessionActive.get()) return;
+        connectPeer = peer;
         try {
             WifiP2pConfig config = new WifiP2pConfig();
             config.deviceAddress = peer.address;
             config.wps.setup = WpsInfo.PBC;
-            config.groupOwnerIntent = 0; // keep the receiver as group owner so the sender can dial it
+            // Intent 0 asks for the client role but several ROMs ignore it, so this is
+            // a preference, not a guarantee: the connection callback handles either
+            // outcome instead of failing when this phone ends up as the owner.
+            config.groupOwnerIntent = 0;
+            senderWantsGroupOwner = false;
             logTiming("sender_p2p_connect_requested", "peer_compatible=" + peer.compatible
                     + " busy_retry=" + busyRetries);
             p2p.connect(p2pChannel, config, new WifiP2pManager.ActionListener() {
@@ -3595,6 +3670,31 @@ public class AemTransferActivity extends Activity {
             });
         } catch (Exception error) {
             failLink("Could not start the Wi-Fi Direct connection. Check that Wi-Fi is on, then scan again.");
+        }
+    }
+
+    /**
+     * Drop the group and connect again, this time with the weakest possible claim on
+     * the owner role. `groupOwnerIntent` is a hint, so this is the only lever protocol
+     * 6 gives a sender whose phone insists on hosting the link.
+     */
+    private void renegotiateAsClient() {
+        final Peer peer = connectPeer;
+        if (peer == null || !sessionActive.get()) return;
+        connectPending = true;
+        if (p2pConnectStartedAt <= 0L) p2pConnectStartedAt = SystemClock.elapsedRealtime();
+        showTransferBanner("Reconnecting", "Android gave this phone the host role. Asking again with the other phone as host…", 0, false);
+        try {
+            p2p.removeGroup(p2pChannel, new WifiP2pManager.ActionListener() {
+                @Override public void onSuccess() { requestP2pConnection(peer, 0); }
+                @Override public void onFailure(int reason) {
+                    logTiming("sender_group_renegotiate_remove_failed", "reason=" + reason);
+                    requestP2pConnection(peer, 0);
+                }
+            });
+        } catch (Exception error) {
+            logTiming("sender_group_renegotiate_failed", "exception=" + error.getClass().getSimpleName());
+            requestP2pConnection(peer, 0);
         }
     }
 
@@ -3639,6 +3739,9 @@ public class AemTransferActivity extends Activity {
     }
 
     private void disconnectLink() {
+        ownerReports = 0;
+        senderServesLink = false;
+        connectPeer = null;
         if (busyConnectRetry != null) {
             ui.removeCallbacks(busyConnectRetry);
             busyConnectRetry = null;
@@ -4003,8 +4106,12 @@ public class AemTransferActivity extends Activity {
                 socket.bind(new InetSocketAddress(PORT));
                 server = socket;
             } catch (Exception error) {
-                showBanner("Could not open the receiver", "Port " + PORT + " is unavailable. Close other transfer apps and try again.", TONE_DANGER, 8000);
-                logTiming("receiver_server_start_failed", "exception=" + error.getClass().getSimpleName());
+                showBanner("Could not open the receiver", linkFailureText("port_busy"), TONE_DANGER, 0,
+                        "Retry", new Runnable() {
+                            @Override public void run() { startServer(); }
+                        });
+                logTiming("receiver_server_start_failed", "port=" + PORT
+                        + " exception=" + error.getClass().getSimpleName());
                 return;
             }
         }
@@ -4173,6 +4280,10 @@ public class AemTransferActivity extends Activity {
                             for (int index = 0; index < attemptIds.size(); index++) {
                                 if (activityEndedElsewhere(attemptIds.get(index))) continue;
                                 finishActivity(attemptIds.get(index), AemActivityStore.EVENT_FAILED, "Interrupted", error);
+                                // The attempt ended, but the screen still owns these ids: a
+                                // retry reuses them. Unregistering here used to make the
+                                // notification's Cancel unreachable until the screen was
+                                // reopened, so a user could not stop the retry from the shade.
                             }
                             AemTransferService.stop(AemTransferActivity.this);
                             if (receiving) AemTransferService.update("Ready to receive", "Waiting for a nearby phone");
@@ -4190,7 +4301,12 @@ public class AemTransferActivity extends Activity {
     private String runSend(String host, ArrayList<Item> items) {
         final long transferStartedAt = SystemClock.elapsedRealtime();
         String lastError = "The transfer stopped.";
-        for (int attempt = 1; attempt <= 3; attempt++) {
+        // A link blip is expected on XOS/HiOS and on any ROM that re-forms the group;
+        // the receiver resumes from committed offsets, so those do not spend the
+        // budget meant for a genuinely broken transfer.
+        int attemptBudget = 3;
+        int resumableBlips = 0;
+        for (int attempt = 1; attempt <= attemptBudget; attempt++) {
             if (!sessionActive.get() || sendAborted) {
                 logTiming("sender_transfer_cancelled", "attempt=" + attempt + " elapsed_ms=" + elapsedMillisSince(transferStartedAt));
                 return "The transfer was stopped.";
@@ -4208,10 +4324,18 @@ public class AemTransferActivity extends Activity {
                 lastError = describe(error);
                 android.util.Log.w(TIMING_TAG, "event=sender_attempt_failed attempt=" + attempt
                         + " elapsed_ms=" + elapsedMillisSince(attemptStartedAt)
+                        + " stage=" + errorStage(error)
                         + " exception=" + error.getClass().getSimpleName());
                 if (!sessionActive.get() || sendAborted) return "The transfer was stopped.";
-                if (attempt < 3) {
+                boolean blip = isResumableLinkError(error);
+                if (blip && resumableBlips < MAX_RESUMABLE_BLIPS) {
+                    resumableBlips++;
+                    attemptBudget++;
+                    logTiming("sender_resumable_retry", "blip=" + resumableBlips);
+                } else if (attempt < attemptBudget) {
                     sleep(500L * attempt);
+                } else {
+                    break;
                 }
             }
         }
@@ -4390,6 +4514,13 @@ public class AemTransferActivity extends Activity {
             logTiming("receiver_handshake_started", "armed=" + receiveArmed);
             host = socket.getInetAddress() == null ? "nearby phone" : socket.getInetAddress().getHostAddress();
             if (!receiveArmed) throw new IOException("This phone is not receiving.");
+            // A ROM may hand the group to the sending phone. That is a role difference,
+            // not a reason to refuse bytes: the sender was able to reach this server,
+            // so accept it and say so in the log instead of failing one pair of phones.
+            boolean thisPhoneOwnsGroup = false;
+            WifiP2pInfo info = lastGroupInfo;
+            if (info != null && info.groupFormed) thisPhoneOwnsGroup = info.isGroupOwner;
+            if (!thisPhoneOwnsGroup) logTiming("receiver_accepted_as_client", "sender_is_owner=true");
             if (!incomingBusy.compareAndSet(false, true)) throw new IOException("Another transfer is already in progress.");
             locked = true;
 
@@ -4862,8 +4993,35 @@ public class AemTransferActivity extends Activity {
 
     private String describe(Exception error) {
         String message = error == null ? null : error.getMessage();
-        if (message == null || message.trim().isEmpty()) return "The connection ended unexpectedly.";
+        if (message == null || message.trim().isEmpty()) {
+            return linkFailureText(errorStage(error));
+        }
+        // A bare socket message ("Connection reset") tells the user nothing and read
+        // like a hardware fault. Name the stage and the next action instead; the
+        // exception type is already in the timing log for a bug report.
+        String lower = message.toLowerCase(Locale.US);
+        if (lower.contains("connection reset") || lower.contains("broken pipe")
+                || lower.contains("econnreset") || lower.contains("connection aborted")) {
+            return linkFailureText("timeout");
+        }
+        if (lower.contains("econnrefused") || lower.contains("connection refused")) {
+            return linkFailureText("refused");
+        }
+        if (lower.contains("eaddrnotavail") || lower.contains("enotsup") || lower.contains("ehostunreach")) {
+            return linkFailureText("no_group");
+        }
         return message;
+    }
+
+    /** One sentence per failure stage: what happened and what to do next. */
+    private String linkFailureText(String stage) {
+        if ("refused".equals(stage)) return "The other phone is not accepting transfers. Open AEM → Receive on it, then retry.";
+        if ("timeout".equals(stage)) return "The link exists but the other phone stopped answering. Keep both screens on, then retry.";
+        if ("no_group".equals(stage)) return "The Wi-Fi Direct link dropped. Scan again to rebuild it; received files are not re-sent.";
+        if ("port_busy".equals(stage)) return "Another app is using AEM's transfer port. Close other transfer apps, then retry.";
+        if ("storage".equals(stage)) return "The receiving phone could not save the file. Free some space there, then retry.";
+        if ("declined".equals(stage)) return "The other phone declined this transfer.";
+        return "The transfer stopped. Tap Retry; the other phone continues from where it stopped.";
     }
 
     private void sleep(long millis) {

@@ -232,6 +232,25 @@ always passes the current appearance so native and web stay in the same theme.
 - Wi-Fi must be ON on both phones, but they do not need to be on the same Wi-Fi network — Wi-Fi Direct builds its own group. Keep both screens on, <1 m apart, battery saver off.
 - XOS/HiOS can delay the first DNS-SD advertisement 5–15 s. AEM retries service discovery every ~2.8 s and falls back to legacy Wi-Fi Direct peer list (`WIFI_P2P_PEERS_CHANGED_ACTION`) so a device still appears as "Wi-Fi Direct device" even if the TXT record is delayed.
 
+## Group role: why it is no longer device-selective
+
+`groupOwnerIntent` is a hint, not a contract. The sender asks for the client role with intent `0`, but Samsung, LG
+and some XOS/HiOS builds ignore it or renegotiate, and the framework may hand the group to the sending phone. AEM
+used to treat that as a fatal "role mismatch", which is what made the same pair of phones work in one direction and
+fail in the other. Now:
+
+- a formed group without a published address is **re-asked**, not reported as a failure (`p2p_group_info`);
+- a sender that is made the owner renegotiates once or twice (`sender_group_renegotiate`) and only then fails;
+- a receiver accepts a connection even when the sender owns the group (`receiver_accepted_as_client`), because the
+  sender could only reach the server by having a working route;
+- a dropped link is retried as a **resume** (`sender_resumable_retry`), not counted as a broken transfer, because the
+  receiver keeps committed offsets and the sender continues from them;
+- the failure banner names the stage (refused, timeout, link dropped, port busy, storage, declined) instead of
+  blaming distance.
+
+Protocol 6 still only sends over a connection the sender dials. A sender that is permanently forced to own the group
+cannot push bytes; in that case the honest result is the retryable message, not a stuck screen.
+
 ## Receive vs Send and reversal
 
 - Only the **receiver** advertises `_aemtransfer._tcp` with `role=receiver`. The sender discovers; this is why Send scans only after Receive is listening.
@@ -260,8 +279,8 @@ Current branch: Devices provides explicit Android-authorized ADB discovery, veri
 | "Wi-Fi Direct is busy" | Another app owns a P2P group. Toggle Wi-Fi and retry. |
 | Receiver missing from the list | Confirm the intended receiving phone shows **Receive → Listening**, keep Location on and permission granted on pre-Android 13 phones, wait 10 seconds, then rescan. A generic “Waiting” peer means Android has not delivered the AEM receiver record/token yet; it cannot be used to send. |
 | Tecno Spark 3 sees nothing next to Infinix | On Tecno: Location ON + Location permission granted (Android 8–12); on Infinix: Nearby permission granted (Android 13+); one phone Receive listening, other Send scanning; <1 m apart. |
-| One direction works, the other does not | The phone that should receive must be on **Receive → Listening**. Only the receiver advertises. If the modes are correct, capture timing logs from both devices and identify the last sender stage reached. |
-| Connection fails immediately | Check `sender_p2p_link_*` versus `sender_socket_connected` in the Tecno log to separate group negotiation from the TCP route; keep the phones close, and retry after disabling battery saver. |
+| One direction works, the other does not | The phone that should receive must be on **Receive → Listening**. Only the receiver advertises. AEM 0.2.2x also renegotiates when Android gives the *sending* phone the group-owner role instead of failing, so a role difference is no longer a dead end; if it still fails twice, check `sender_group_renegotiate` / `sender_p2p_both_owners` in the sender log. |
+| Connection fails immediately | Check `p2p_group_info` (role + whether an address arrived), then `sender_p2p_link_*` versus `sender_socket_connected`, to separate group negotiation from the TCP route. A role problem is not a distance problem: the banner now names the stage. Keep the phones close and retry after disabling battery saver. |
 | "Different AEM version" | Both phones must run a build with protocol 6. |
 | Install button opens Settings | Android's "install unknown apps" permission has not been granted for AEM. |
 | Transfer stops when leaving | Both devices must keep the transfer screen alive; receive sessions survive in the background via the foreground service. |

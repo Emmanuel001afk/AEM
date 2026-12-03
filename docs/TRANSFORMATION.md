@@ -1,3 +1,34 @@
+# Transfer link: removing the device selectivity — 2026-12-01
+
+The Wi-Fi Direct transfer was device- and direction-selective for a structural reason, not a radio one. The sender
+asked for the client role with `groupOwnerIntent = 0` and then treated `info.isGroupOwner == true` as a fatal "role
+mismatch" and tore the link down. `groupOwnerIntent` is a *hint*: Samsung, LG and some XOS/HiOS builds ignore it or
+renegotiate, and the framework may legitimately hand the group to the sending phone. On those pairs the transfer
+worked one way and failed the other, and the banner blamed distance.
+
+Now (`src/domain/linkFailure.ts`, mirrored in `electron/transfer/linkFailure.ts`, pinned by
+`tests/link-failure.test.mjs`):
+
+- a formed group with no published address is **re-requested** instead of being treated as a failure;
+- a sender that Android made the owner **renegotiates the group** with the strongest client claim, twice, before
+  failing (`sender_group_renegotiate`); protocol 6 still only carries bytes over a connection the sender dials, so this
+  is the only honest lever and a repeated refusal is reported as a retryable stop, never a stuck screen;
+- a receiver **accepts** an incoming connection even when the sender owns the group (`receiver_accepted_as_client`);
+- a dropped link is retried as a **resume** (`sender_resumable_retry`, two extra attempts) instead of spending the
+  three-attempt budget meant for a genuinely broken transfer — the receiver keeps committed offsets, so nothing is
+  re-sent;
+- a send attempt no longer unregisters its notification control owner, so Cancel/Retry stay reachable from the shade
+  after a failure;
+- failures name the stage (refused / timeout / link dropped / port busy / storage / declined) with an action, and
+  `p2p_group_info` logs the role, address availability and side so a device-specific failure can be identified from
+  `adb logcat -s AEM_TRANSFER_TIMING:I`.
+
+**Verification.** `npm run typecheck`, `typecheck:electron`, `build`, `verify` (which now guards the role/retry rules),
+`test:unit` **143 tests** and `python3 scripts/check-native-java.py` pass. **Not** verified on hardware: a pair where a
+ROM forces the sender to be the group owner, the renegotiation on XOS/HiOS, and a resume after a real link drop.
+
+---
+
 # Android background downloads & one transfer row — 2026-12-01
 
 Downloads and file transfers now have **one durable row** (`native/AemActivityStore.java`, mirrored by

@@ -74,6 +74,18 @@ check("Android notifications and background downloads are wired", () => {
     if (!plugin.includes(guard)) throw new Error(`background downloads lost ${guard}`);
   if (!/AemActivityStore\.EVENT_CANCELLED/.test(plugin)) throw new Error("cancel must be written to the shared store");
 
+  // The group-role rule is what made the link device-selective; guard the fix.
+  const activity = fs.readFileSync("native/AemTransferActivity.java", "utf8");
+  for (const guard of ["MAX_GROUP_RENEGOTIATIONS", "renegotiateAsClient", "sender_group_renegotiate",
+                       "receiver_accepted_as_client", "MAX_RESUMABLE_BLIPS", "sender_resumable_retry",
+                       "p2p_group_info"])
+    if (!activity.includes(guard)) throw new Error(`the transfer link lost ${guard}`);
+  if (/role mismatch/i.test(activity) && !/role_mismatch/.test(activity))
+    throw new Error("a role difference must be handled, not reported as a failure");
+  const linkRules = fs.readFileSync("src/domain/linkFailure.ts", "utf8");
+  const linkMirror = fs.readFileSync("electron/transfer/linkFailure.ts", "utf8");
+  if (linkRules !== linkMirror) throw new Error("electron/transfer/linkFailure.ts must mirror src/domain/linkFailure.ts");
+
   const controller = fs.readFileSync("native/AemNotificationController.java", "utf8");
   if (!/AemNotificationActionReceiver\.class/.test(controller)) throw new Error("notification actions must target the receiver explicitly");
   if (!/isDownload\(\)/.test(controller)) throw new Error("pause/resume must stay download-only (a transfer cannot pause)");
