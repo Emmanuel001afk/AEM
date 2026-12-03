@@ -505,8 +505,13 @@ public class AemTransferActivity extends Activity {
             render();
         }
         if (AemTransferControl.OP_CANCEL.equals(intent.getStringExtra("operation"))) {
-            String id = intent.getStringExtra(AemNotificationController.EXTRA_ID);
-            if (AemTransferControl.OP_CANCEL.equals(AemTransferControl.takePending(id))) cancelActiveTransferFromNotification();
+            // Route to the same Runnable the on-screen Cancel uses, so there is one
+            // cancel path rather than a second one that drifts.
+            String cancelId = intent.getStringExtra(AemNotificationController.EXTRA_ID);
+            if (AemTransferControl.OP_CANCEL.equals(AemTransferControl.takePending(cancelId))) {
+                Runnable cancel = activeTransferCancel;
+                if (cancel != null) cancel.run();
+            }
         }
         String appearance = intent.getStringExtra("appearance");
         if (appearance == null) return;
@@ -4542,7 +4547,7 @@ public class AemTransferActivity extends Activity {
         transferIo.execute(new Runnable() {
             @Override public void run() {
                 logTiming("sender_worker_start", "queue_wait_ms=" + elapsedMillisSince(senderQueuedAt));
-                final String error = runSend(host, items);
+                final String error = runSend(host, items, attemptIds);
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         sendingNow.set(false);
@@ -4605,7 +4610,7 @@ public class AemTransferActivity extends Activity {
         });
     }
 
-    private String runSend(String host, ArrayList<Item> items) {
+    private String runSend(String host, ArrayList<Item> items, ArrayList<String> attemptIds) {
         final long transferStartedAt = SystemClock.elapsedRealtime();
         String lastError = "The transfer stopped.";
         // A link blip is expected on XOS/HiOS and on any ROM that re-forms the group;
@@ -4838,6 +4843,9 @@ public class AemTransferActivity extends Activity {
 
     private void handleIncoming(Socket socket) {
         boolean completed = false;
+        // Declared outside the try: the failure path reports on the same rows, and a
+        // local declared inside the try is invisible to the catch that follows it.
+        final ArrayList<String> receiveIds = new ArrayList<>();
         ArrayList<Header> headers = new ArrayList<>();
         String id = null;
         String host = null;
@@ -4953,10 +4961,10 @@ public class AemTransferActivity extends Activity {
                 });
                 recordHistory("DECLINED", senderLabel, total, "Declined on this phone");
                 for (int index = 0; index < headers.size(); index++) {
-                    String id = beginActivity(AemActivityStore.KIND_TRANSFER, AemActivityStore.DIRECTION_RECEIVE,
+                    String declinedId = beginActivity(AemActivityStore.KIND_TRANSFER, AemActivityStore.DIRECTION_RECEIVE,
                             senderLabel, baseName(headers.get(index).path), headers.get(index).size, "");
-                    AemActivityStore.Row row = activityStore().get(id);
-                    if (row != null) finishActivity(id, AemActivityStore.EVENT_DECLINED, "Declined on this phone", null);
+                    AemActivityStore.Row row = activityStore().get(declinedId);
+                    if (row != null) finishActivity(declinedId, AemActivityStore.EVENT_DECLINED, "Declined on this phone", null);
                 }
                 return;
             }
@@ -4968,7 +4976,6 @@ public class AemTransferActivity extends Activity {
             File destination = transferDir();
             // Start one receiving row per incoming file, named after the sender so
             // the shade says "Receiving from <phone>" and "from" is never guessed.
-            final ArrayList<String> receiveIds = new ArrayList<>();
             for (int index = 0; index < count; index++) {
                 Header header = headers.get(index);
                 receiveIds.add(beginActivity(AemActivityStore.KIND_TRANSFER, AemActivityStore.DIRECTION_RECEIVE,

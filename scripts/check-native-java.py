@@ -274,6 +274,40 @@ def api_shape_problems(path: pathlib.Path, tree) -> list[str]:
 
 
 
+def catch_scope_problems(path: pathlib.Path, tree) -> list[str]:
+    """A local declared inside a try but used in its catch/finally cannot compile.
+
+    javac reports this as "cannot find symbol", which reads like a typo and sends you
+    looking in the wrong place. The Android job is the real gate; this catches the
+    shape offline so a push does not have to fail twice for the same reason.
+    """
+    problems: list[str] = []
+    for _, statement in tree.filter(javalang.tree.TryStatement):
+        if not statement.catches and not statement.finally_block:
+            continue
+        declared_inside: set[str] = set()
+        for _, declarator in statement.block.filter(javalang.tree.VariableDeclarator):
+            declared_inside.add(declarator.name)
+        used_after: set[str] = set()
+        for clause in list(statement.catches or []) + ([statement.finally_block] if statement.finally_block else []):
+            for _, reference in clause.filter(javalang.tree.MemberReference):
+                if not reference.qualifier:
+                    used_after.add(reference.name)
+        # Only names declared *only* inside this try: one declared at method level and
+        # shadowed inside the try is a different (worse) bug, caught by the duplicate check.
+        method_locals = {
+            declarator.name
+            for _, method in tree.filter(javalang.tree.MethodDeclaration)
+            for _, declarator in method.filter(javalang.tree.VariableDeclarator)
+        }
+        for name in sorted(declared_inside & used_after):
+            problems.append(
+                f"{path.name}: {name} is declared inside a try but used in its catch/finally, "
+                "where it is out of scope"
+            )
+    return problems
+
+
 def main() -> int:
     sources = sorted(NATIVE.glob("*.java"))
     if not sources:
@@ -295,6 +329,7 @@ def main() -> int:
         try:
             tree = javalang.parse.parse(path.read_text(encoding="utf-8"))
             problems.extend(api_shape_problems(path, tree))
+            problems.extend(catch_scope_problems(path, tree))
         except Exception:  # noqa: BLE001 - a parse failure is reported by check()
             pass
 
