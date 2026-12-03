@@ -89,6 +89,16 @@ check("Android notifications and background downloads are wired", () => {
   for (const guard of ["REQUIREMENTS", "scoreCoverage", "openGaps"])
     if (!parity.includes(guard)) throw new Error(`the reliability audit lost ${guard}`);
 
+  // The simple LAN path is what answers "why is this using Wi-Fi Direct"; guard that it
+  // stays a real code path and not a paragraph.
+  for (const guard of ["LAN_PORT", "isPrivateIPv4", "lanReadiness", "routeOrder"])
+    if (!fs.readFileSync("src/domain/lanLink.ts", "utf8").includes(guard))
+      throw new Error(`the local-network path lost ${guard}`);
+  for (const guard of ["LanTransfer.Server", "handleLanIncoming", "sendOverLan", "closeLanServer"])
+    if (!activity.includes(guard)) throw new Error(`the Android activity lost the LAN path: ${guard}`);
+  if (!fs.readFileSync("native/LanTransfer.java", "utf8").includes("_aemlan._tcp"))
+    throw new Error("the LAN receiver must advertise a service other phones can find");
+
   const linkRules = fs.readFileSync("src/domain/linkFailure.ts", "utf8");
   const linkMirror = fs.readFileSync("electron/transfer/linkFailure.ts", "utf8");
   if (linkRules !== linkMirror) throw new Error("electron/transfer/linkFailure.ts must mirror src/domain/linkFailure.ts");

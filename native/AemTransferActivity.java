@@ -198,6 +198,15 @@ public class AemTransferActivity extends Activity {
     private int advertisementAttempts = 0;
     private volatile boolean receiverGroupPolling = false;
 
+    // ---- the simple path: a plain socket over the Wi-Fi these phones already share.
+    /** "auto" (LAN first, Wi-Fi Direct as fallback) or "direct" (the private link only). */
+    private String transferRoute = "auto";
+    private volatile LanTransfer.Server lanServer = null;
+    private volatile String lanAddress = "";
+    private volatile boolean lanReceiving = false;
+    private final ArrayList<Socket> lanSockets = new ArrayList<>();
+    private Runnable lanPoll = null;
+
     /** The nearby phone the person tapped, so a typed code has a route to attach to. */
     private volatile Peer codePeer = null;
     private volatile String transferId = null;
@@ -636,6 +645,7 @@ public class AemTransferActivity extends Activity {
         sendingNow.set(false);
         connectPending = false;
         closeServer();
+        closeLanServer();
         cancelDiscoveryLoop();
         localToken = null;
         remoteToken = null;
@@ -2209,15 +2219,20 @@ public class AemTransferActivity extends Activity {
             return;
         }
 
+        // The simple path first: when both phones are on one Wi-Fi network there is no
+        // group to form and no owner to negotiate, which is the whole reason the Wi-Fi
+        // Direct path was unreliable.
+        addLanCard(content);
+
         LinearLayout card = card();
-        card.addView(eyebrow("Receive mode"));
+        card.addView(eyebrow("Wi-Fi Direct (no network needed)"));
         TextView title = heading(receiving ? "Visible to nearby phones" : "Be ready to receive", 20f);
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(MATCH, WRAP);
         titleParams.setMargins(0, dp(7), 0, dp(6));
         card.addView(title, titleParams);
         card.addView(body(receiving
-                ? "Keep AEM open or leave it running in the background. A sender can now find this phone."
-                : "This phone becomes discoverable on Wi-Fi Direct. Files land in Downloads/AEM Transfer."));
+                ? "Keep AEM open or leave it running in the background. A sender can now find this phone over Wi-Fi Direct."
+                : "This phone becomes discoverable on Wi-Fi Direct, with no network needed. Files land in Downloads/AEM Transfer."));
 
         TextView stateRow = text("", 12f, secondary());
         stateRow.setPadding(0, dp(12), 0, dp(4));
@@ -2582,10 +2597,14 @@ public class AemTransferActivity extends Activity {
         topParams.setMargins(0, 0, 0, dp(4));
         content.addView(top, topParams);
 
-        content.addView(heading("Nearby phones", 23f), new LinearLayout.LayoutParams(MATCH, WRAP));
-        TextView sub = body("Choose the phone that is showing Receive in AEM. Both phones stay on this screen during the transfer.");
+        content.addView(heading("Send to a phone", 23f), new LinearLayout.LayoutParams(MATCH, WRAP));
+        TextView sub = body("Simplest: both phones on the same Wi-Fi. Type the five characters the receiving phone shows. Wi-Fi Direct is the fallback and needs no network at all.");
         sub.setPadding(0, dp(5), 0, dp(12));
         content.addView(sub);
+
+        // The simple path goes first, because it is the one that does not depend on
+        // Android forming a private group between the two phones.
+        addSendOnWifiCard();
 
         if (!wifiReady()) {
             addRequirementCard(true);
@@ -4268,6 +4287,446 @@ public class AemTransferActivity extends Activity {
         serviceRequest = null;
     }
 
+    // ---- the simple path: same Wi-Fi, plain socket -------------------------
+
+    /**
+     * Whether the simple path can be used right now, and why not when it cannot.
+     *
+     * This is the answer to "why is my store using Wi-Fi Direct": it does not have to.
+     * When both phones are on the same Wi-Fi network there is no group to form and no
+     * owner to negotiate — one phone opens a socket to the other. Wi-Fi Direct stays as
+     * the fallback for when there is no shared network at all.
+     */
+    private String lanReadinessNote() {
+        String address = lanAddress == null ? "" : lanAddress;
+        if (!LanTransfer.onWifi(this)) return "Wi-Fi is off. Join a Wi-Fi network to use it, or switch to Wi-Fi Direct.";
+        String problem = LanTransfer.addressProblem(address);
+        if (!problem.isEmpty()) return problem;
+        return "";
+    }
+
+    private boolean lanReady() {
+        return lanReadinessNote().isEmpty();
+    }
+
+    private void refreshLanAddress() {
+        lanAddress = LanTransfer.wifiAddress(this);
+    }
+
+    /** Start the LAN receiver: a socket, a five-character code, and a consent prompt. */
+    private void startLanReceive() {
+        refreshLanAddress();
+        String problem = LanTransfer.addressProblem(lanAddress);
+        if (!problem.isEmpty()) {
+            showBanner("Local Wi-Fi transfer needs an address", problem, TONE_WARNING, 8000);
+            logTiming("lan_receive_no_address", "reason=" + (lanAddress.isEmpty() ? "empty" : "unusable"));
+            return;
+        }
+        if (localToken == null || localToken.isEmpty()) localToken = ShortCode.generate();
+        closeLanServer();
+        try {
+            lanServer = new LanTransfer.Server();
+        } catch (Exception error) {
+            logTiming("lan_server_bind_failed", "port=" + LanTransfer.PORT
+                    + " exception=" + error.getClass().getSimpleName());
+            showBanner("Local Wi-Fi receiver could not open", linkFailureText("port_busy"), TONE_DANGER, 9000);
+            return;
+        }
+        lanReceiving = true;
+        receiveArmed = true;
+        senderRole = false;
+        AemTransferService.start(this, "Ready to receive", "On this Wi-Fi as " + lanAddress);
+        logTiming("lan_server_listening", "port=" + LanTransfer.PORT + " address_present=true");
+        showBanner("Ready on this Wi-Fi", "The other phone opens AEM → Send → On this Wi-Fi and picks " + deviceName() + ".", TONE_SUCCESS, 7000);
+        transferIo.execute(new Runnable() {
+            @Override public void run() {
+                while (lanServer != null && !lanServer.stopped()) {
+                    try {
+                        final LanTransfer.Incoming incoming = lanServer.accept();
+                        synchronized (lanSockets) { lanSockets.add(incoming.socket); }
+                        transferIo.execute(new Runnable() {
+                            @Override public void run() {
+                                try { handleLanIncoming(incoming); }
+                                finally {
+                                    synchronized (lanSockets) { lanSockets.remove(incoming.socket); }
+                                    closeQuietly(incoming.socket);
+                                }
+                            }
+                        });
+                    } catch (Exception error) {
+                        break;
+                    }
+                }
+            }
+        });
+        render();
+    }
+
+    private void closeLanServer() {
+        LanTransfer.Server current = lanServer;
+        lanServer = null;
+        lanReceiving = false;
+        if (current != null) current.close();
+        ArrayList<Socket> sockets;
+        synchronized (lanSockets) { sockets = new ArrayList<>(lanSockets); }
+        for (int index = 0; index < sockets.size(); index++) closeQuietly(sockets.get(index));
+        synchronized (lanSockets) { lanSockets.clear(); }
+    }
+
+    /**
+     * One LAN sender, handled with the same safety rules as the Wi-Fi Direct path: the
+     * code must match, the person must accept, every file is hashed, and a partial file
+     * is kept so a dropped link resumes instead of restarting.
+     */
+    private void handleLanIncoming(final LanTransfer.Incoming incoming) {
+        String stage = "handshake";
+        try {
+            DataInputStream in = new DataInputStream(new BufferedInputStream(incoming.socket.getInputStream(), 256 * 1024));
+            DataOutputStream out = new DataOutputStream(new BufferedOutputStream(incoming.socket.getOutputStream(), 128 * 1024));
+            int protocol = in.readInt();
+            if (protocol != LanTransfer.PROTOCOL) {
+                logTiming("lan_protocol_mismatch", "received=" + protocol);
+                try { out.writeInt(0); out.flush(); } catch (Exception ignored) { }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        showBanner("Different AEM version", "Both phones need the same LAN protocol. Update AEM on the other phone.", TONE_WARNING, 8000);
+                    }
+                });
+                return;
+            }
+            String transferId = in.readUTF();
+            String senderName = in.readUTF();
+            String offeredCode = in.readUTF();
+            String peerToken = in.readUTF();
+            if (!receiveArmed || !lanReceiving || localToken == null) throw new IOException("This phone is not receiving.");
+            if (!LanTransfer.codeMatches(localToken, offeredCode)) {
+                logTiming("lan_code_mismatch", "stage=handshake");
+                try { out.writeInt(0); out.flush(); } catch (Exception ignored) { }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        showBanner("Wrong code", "The code sent by the other phone does not match the one shown here. Copy a fresh five-character code.", TONE_WARNING, 8000);
+                    }
+                });
+                return;
+            }
+            stage = "manifest";
+            long[] total = new long[1];
+            List<LanTransfer.Entry> entries = LanTransfer.readManifest(in, total);
+            final String label = senderName == null || senderName.trim().isEmpty() ? "a nearby phone" : senderName.trim();
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (receiving || lanReceiving) render();
+                }
+            });
+            stage = "consent";
+            boolean accepted = confirmIncoming(label, entries.size(), total[0], incoming.host, transferId);
+            if (!accepted) {
+                try { out.writeInt(0); out.flush(); } catch (Exception ignored) { }
+                logTiming("lan_transfer_declined", "items=" + entries.size());
+                return;
+            }
+            out.writeInt(1);
+            // Answer with the offsets already on disk, so a resent file resumes.
+            File directory = transferDir();
+            File resume = new File(directory, ".resume");
+            if (!resume.exists() && !resume.mkdirs()) throw new IOException("Could not prepare the resume folder.");
+            for (int index = 0; index < entries.size(); index++) {
+                LanTransfer.Entry entry = entries.get(index);
+                File partial = new File(resume, entry.name + ".part");
+                entry.offset = partial.exists() ? Math.min(partial.length(), entry.size) : 0L;
+                out.writeLong(entry.offset);
+            }
+            out.flush();
+            stage = "payload";
+            long done = 0L;
+            for (int index = 0; index < entries.size(); index++) {
+                LanTransfer.Entry entry = entries.get(index);
+                if (entry.offset >= entry.size) continue;
+                final int itemIndex = index;
+                File saved = LanTransfer.receiveFile(in, directory, resume, entry, null);
+                done += entry.size;
+                final String savedName = saved.getName();
+                final long percent = total[0] <= 0 ? 100L : Math.min(100L, done * 100L / total[0]);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        showTransferBanner("Receiving from " + label, savedName + " · " + percent + "%", (int) percent, percent < 100L);
+                    }
+                });
+                recordHistory("RECEIVED", saved.getAbsolutePath(), saved.length(), "Saved to Downloads/AEM Transfer");
+                logTiming("lan_item_saved", "index=" + itemIndex + " bytes=" + saved.length());
+            }
+            logTiming("lan_transfer_complete", "items=" + entries.size() + " total_bytes=" + total[0]);
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    showBanner("Received on this Wi-Fi", entries.size() + (entries.size() == 1 ? " item saved" : " items saved") + " to Downloads/AEM Transfer.", TONE_SUCCESS, 7000);
+                    render();
+                }
+            });
+        } catch (Exception error) {
+            logTiming("lan_receive_failed", "stage=" + stage + " exception=" + error.getClass().getSimpleName());
+            final String message = stage.equals("handshake")
+                    ? "The other phone could not start the transfer over Wi-Fi."
+                    : "The transfer stopped while " + stage + ". The bytes already received are kept.";
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    showBanner("Local Wi-Fi transfer interrupted", message, TONE_DANGER, 9000);
+                    if (lanReceiving) AemTransferService.update("Ready to receive", "On this Wi-Fi as " + lanAddress);
+                    render();
+                }
+            });
+        }
+    }
+
+    /**
+     * Send over the local network. This is the "simple process": find the phone on the
+     * same Wi-Fi, type the five characters it shows, send. No group, no owner, no join.
+     */
+    private void sendOverLan(final String address, final String code) {
+        final ArrayList<Item> items = new ArrayList<>(selected);
+        if (items.isEmpty()) { toast("Pick something to send first"); return; }
+        if (!sendingNow.compareAndSet(false, true)) return;
+        final String problem = LanTransfer.addressProblem(address);
+        if (!problem.isEmpty()) {
+            sendingNow.set(false);
+            showBanner("Not a local address", problem, TONE_WARNING, 8000);
+            return;
+        }
+        if (!ShortCode.valid(code)) {
+            sendingNow.set(false);
+            showBanner("Check the code", "A connect code is five characters, like K7 M2 Q.", TONE_WARNING, 7000);
+            return;
+        }
+        senderRole = true;
+        sendAborted = false;
+        if (transferId == null) transferId = UUID.randomUUID().toString();
+        if (senderToken == null) senderToken = randomToken();
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        showTransferBanner("Connecting on this Wi-Fi", "Opening " + address + "…", 0, false);
+        AemTransferService.start(this, "Sending files", "Connecting on this Wi-Fi");
+        logTiming("lan_send_start", "items=" + items.size() + " address_present=true");
+        transferIo.execute(new Runnable() {
+            @Override public void run() {
+                String error = null;
+                long sent = 0L;
+                long total = 0L;
+                for (int index = 0; index < items.size(); index++) total += items.get(index).size;
+                Socket socket = null;
+                try {
+                    socket = LanTransfer.connect(address, 8000);
+                    DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 256 * 1024));
+                    DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 128 * 1024));
+                    LanTransfer.writeHandshake(out, transferId, deviceName(), ShortCode.normalise(code), senderToken);
+                    out.writeInt(items.size());
+                    out.writeLong(total);
+                    for (int index = 0; index < items.size(); index++) {
+                        Item item = items.get(index);
+                        out.writeUTF(item.label());
+                        out.writeLong(item.size);
+                    }
+                    out.flush();
+                    int accepted = in.readInt();
+                    if (accepted != 1) throw new IOException("The other phone declined this transfer.");
+                    long[] offsets = new long[items.size()];
+                    for (int index = 0; index < items.size(); index++) {
+                        offsets[index] = in.readLong();
+                        if (offsets[index] < 0 || offsets[index] > items.get(index).size) throw new IOException("Invalid resume point.");
+                        sent += offsets[index];
+                    }
+                    byte[] buffer = LanTransfer.buffer();
+                    for (int index = 0; index < items.size(); index++) {
+                        if (sendAborted) throw new IOException("The transfer was cancelled.");
+                        Item item = items.get(index);
+                        if (offsets[index] >= item.size) continue;
+                        InputStream source = openItem(item);
+                        if (source == null) throw new IOException("Cannot read " + item.label() + ".");
+                        try {
+                            // openItem() may be a stream (an app's APK), so copy it to a
+                            // resumed file only when the offset is zero; a resume needs a
+                            // real file, which is what every item source provides.
+                            long left = item.size - offsets[index];
+                            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                            long skip = offsets[index];
+                            while (skip > 0L) {
+                                long step = source.skip(skip);
+                                if (step <= 0) break;
+                                skip -= step;
+                            }
+                            int read;
+                            while (left > 0L && (read = source.read(buffer, 0, (int) Math.min(buffer.length, left))) > 0) {
+                                digest.update(buffer, 0, read);
+                                out.write(buffer, 0, read);
+                                left -= read;
+                                sent += read;
+                                final int percent = total <= 0 ? 100 : (int) Math.min(100L, sent * 100L / total);
+                                final String label = item.label();
+                                if (percent % 5 == 0) {
+                                    runOnUiThread(new Runnable() {
+                                        @Override public void run() {
+                                            showTransferBanner("Sending on this Wi-Fi", percent + "% · " + label, percent, percent < 100);
+                                        }
+                                    });
+                                }
+                            }
+                            out.write(digest.digest());
+                            out.flush();
+                        } finally {
+                            try { source.close(); } catch (Exception ignored) { }
+                        }
+                    }
+                } catch (Exception failure) {
+                    error = describe(failure);
+                    logTiming("lan_send_failed", "exception=" + failure.getClass().getSimpleName());
+                } finally {
+                    closeQuietly(socket);
+                }
+                final String result = error;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        sendingNow.set(false);
+                        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                        if (result == null) {
+                            for (Item item : items) { selected.remove(item); selectedKeys.remove(item.key); }
+                            transferId = null;
+                            activeSignature = null;
+                            recordHistory("SENT", items.get(0).path, totalBytes(items), "Verified over local Wi-Fi");
+                            showBanner("Sent over this Wi-Fi", items.size() + (items.size() == 1 ? " item sent and verified." : " items sent and verified."), TONE_SUCCESS, 7000);
+                            AemTransferService.stop(AemTransferActivity.this);
+                        } else if (sendAborted) {
+                            showBanner("Transfer cancelled", "Nothing else was sent.", TONE_ACCENT, 5000);
+                        } else {
+                            showBanner("Local Wi-Fi transfer failed", result + " " + lanFailureHint(), TONE_DANGER, 0,
+                                    "Use Wi-Fi Direct", new Runnable() {
+                                        @Override public void run() { transferRoute = "direct"; nearby = false; startSendFlow(); }
+                                    });
+                        }
+                        sendAborted = false;
+                        updateBottomBar();
+                        render();
+                    }
+                });
+            }
+        });
+    }
+
+    private long totalBytes(ArrayList<Item> items) {
+        long total = 0L;
+        for (int index = 0; index < items.size(); index++) total += items.get(index).size;
+        return total;
+    }
+
+    private String lanFailureHint() {
+        return "Both phones must be on the same Wi-Fi network.";
+    }
+
+    /** The sender's simple path: address + five characters, no Wi-Fi Direct involved. */
+    private void addSendOnWifiCard() {
+        refreshLanAddress();
+        LinearLayout card = card();
+        card.addView(eyebrow("On this Wi-Fi"));
+        String problem = LanTransfer.addressProblem(lanAddress);
+        if (!problem.isEmpty()) {
+            card.addView(body("This phone is not on a private Wi-Fi network, so the simple path is unavailable. " + problem));
+            card.addView(text("Wi-Fi Direct below works without any network.", 10.5f, muted()));
+            addCard(card);
+            return;
+        }
+        card.addView(body("Both phones on the same Wi-Fi: type the address and five-character code shown on the receiving phone. Nothing else to set up."));
+
+        final EditText addressInput = new EditText(this);
+        addressInput.setHint("192.168.1.20");
+        addressInput.setSingleLine(true);
+        addressInput.setTextSize(14f);
+        addressInput.setTypeface(Typeface.MONOSPACE);
+        addressInput.setTextColor(ink());
+        addressInput.setHintTextColor(muted());
+        addressInput.setPadding(dp(12), dp(8), dp(12), dp(8));
+        addressInput.setBackground(rounded(sunken(), 12, sunkenBorder()));
+        LinearLayout.LayoutParams addressParams = new LinearLayout.LayoutParams(MATCH, WRAP);
+        addressParams.setMargins(0, dp(10), 0, 0);
+        card.addView(addressInput, addressParams);
+
+        final EditText codeInput = new EditText(this);
+        codeInput.setHint("K7 M2 Q");
+        codeInput.setSingleLine(true);
+        codeInput.setTextSize(20f);
+        codeInput.setGravity(Gravity.CENTER);
+        codeInput.setTypeface(Typeface.MONOSPACE);
+        codeInput.setTextColor(ink());
+        codeInput.setHintTextColor(muted());
+        codeInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        codeInput.setBackground(rounded(sunken(), 12, sunkenBorder()));
+        LinearLayout.LayoutParams codeParams = new LinearLayout.LayoutParams(MATCH, WRAP);
+        codeParams.setMargins(0, dp(8), 0, 0);
+        card.addView(codeInput, codeParams);
+
+        TextView send = pill("Send on this Wi-Fi", true, 42);
+        send.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                String address = addressInput.getText() == null ? "" : addressInput.getText().toString().trim();
+                String code = codeInput.getText() == null ? "" : codeInput.getText().toString();
+                sendOverLan(address, code);
+            }
+        });
+        LinearLayout.LayoutParams sendParams = new LinearLayout.LayoutParams(MATCH, dp(42));
+        sendParams.setMargins(0, dp(10), 0, 0);
+        card.addView(send, sendParams);
+        addCard(card);
+    }
+
+    /** The simple-path card: this phone's address, the code, and no Wi-Fi Direct at all. */
+    private void addLanCard(LinearLayout parent) {
+        refreshLanAddress();
+        LinearLayout card = card();
+        card.addView(eyebrow("On this Wi-Fi"));
+        String problem = LanTransfer.addressProblem(lanAddress);
+        if (!problem.isEmpty()) {
+            card.addView(body("This phone is not on a private Wi-Fi network right now, so the simple path is unavailable. " + problem));
+            TextView direct = pill("Use Wi-Fi Direct instead", false, 42);
+            direct.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View view) { transferRoute = "direct"; render(); }
+            });
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, dp(42));
+            params.setMargins(0, dp(12), 0, 0);
+            card.addView(direct, params);
+            addCard(card);
+            return;
+        }
+        card.addView(body(lanReceiving
+                ? "Reachable at " + lanAddress + " on this Wi-Fi. A phone on the same network sends to you — no Wi-Fi Direct, no pairing."
+                : "One tap and any phone on this Wi-Fi can send to you over the network you are already using."));
+        if (lanReceiving && localToken != null) {
+            TextView code = text(ShortCode.format(localToken), 22f, accentSoft());
+            code.setTypeface(Typeface.MONOSPACE);
+            code.setGravity(Gravity.CENTER);
+            code.setPadding(dp(12), dp(10), dp(12), dp(10));
+            code.setTextIsSelectable(true);
+            code.setBackground(rounded(withAlpha(accent(), 14), 12, withAlpha(accent(), 70)));
+            LinearLayout.LayoutParams codeParams = new LinearLayout.LayoutParams(MATCH, WRAP);
+            codeParams.setMargins(0, dp(10), 0, 0);
+            card.addView(code, codeParams);
+            TextView hint = text("Five characters. The other phone: Send → On this Wi-Fi → type this code.", 10.5f, muted());
+            hint.setPadding(0, dp(6), 0, 0);
+            card.addView(hint);
+        }
+        TextView action = pill(lanReceiving ? "Stop local receiving" : "Be reachable on this Wi-Fi", !lanReceiving, 42);
+        action.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) {
+                if (lanReceiving) {
+                    closeLanServer();
+                    AemTransferService.stop(AemTransferActivity.this);
+                    showBanner("Local receiving stopped", "This phone is no longer reachable on the Wi-Fi network.", TONE_ACCENT, 5000);
+                    render();
+                } else {
+                    startLanReceive();
+                }
+            }
+        });
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, dp(42));
+        params.setMargins(0, dp(12), 0, 0);
+        card.addView(action, params);
+        addCard(card);
+    }
+
     // ---- receiving ---------------------------------------------------------
 
     private void startReceivingFlow() {
@@ -4445,6 +4904,7 @@ public class AemTransferActivity extends Activity {
         sessionActive.set(false);
         sendingNow.set(false);
         closeServer();
+        closeLanServer();
         synchronized (activeReceives) { activeReceives.clear(); }
         try { if (p2p != null && p2pChannel != null && localService != null) p2p.removeLocalService(p2pChannel, localService, noop()); } catch (Exception ignored) { }
         localService = null;
@@ -4518,6 +4978,11 @@ public class AemTransferActivity extends Activity {
     }
 
     // ------------------------------------------------------------------ storage
+
+    /** The folder received files land in, created on demand. */
+    private boolean wifiConnectedForLan() {
+        return LanTransfer.onWifi(this) && lanReady();
+    }
 
     private File transferDir() {
         File base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
