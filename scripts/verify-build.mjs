@@ -104,7 +104,7 @@ check("Android notifications and background downloads are wired", () => {
   const workflow = fs.readFileSync(".github/workflows/aem-android-final.yml", "utf8");
   // Every .java under native/ has to reach the Capacitor project, or the Android build fails
   // with "cannot find symbol" long after local checks were green (that is exactly what
-  // happened to ManualCode.java). Derive the list instead of trusting a hand-written one.
+  // happened to a new native file). Derive the list instead of trusting a hand-written one.
   for (const file of fs.readdirSync("native").filter((name) => name.endsWith(".java")))
     if (!workflow.includes(`cp native/${file}`)) throw new Error(`the Android build does not copy ${file}`);
   if (!workflow.includes("scripts/test-native-java.sh")) throw new Error("the Android build must run the native store tests");

@@ -122,6 +122,8 @@ import java.util.zip.ZipFile;
  */
 public class AemTransferActivity extends Activity {
     private static final int PORT = 38177;
+    /** A dropped local service is common while the group is still forming; retry a few times. */
+    private static final int MAX_ADVERTISEMENT_ATTEMPTS = 3;
     private static final int PROTOCOL = 6;
     private static final int PERM_NEARBY = 7001;
     private static final int PERM_MEDIA = 7002;
@@ -192,6 +194,12 @@ public class AemTransferActivity extends Activity {
     private volatile String remoteToken = null;
     private volatile String localToken = null;
     private volatile String senderToken = null;
+    /** How many times the advertisement was retried before telling the person. */
+    private int advertisementAttempts = 0;
+    private volatile boolean receiverGroupPolling = false;
+
+    /** The nearby phone the person tapped, so a typed code has a route to attach to. */
+    private volatile Peer codePeer = null;
     private volatile String transferId = null;
 
     private final AtomicBoolean sendingNow = new AtomicBoolean(false);
@@ -2214,7 +2222,13 @@ public class AemTransferActivity extends Activity {
         TextView stateRow = text("", 12f, secondary());
         stateRow.setPadding(0, dp(12), 0, dp(4));
         if (receiving) {
-            stateRow.setText("●  Listening as " + deviceName() + bandSuffix());
+            // "Listening" alone was a lie when the socket was bound but no network
+            // existed between the phones: the other side could not reach this port.
+            boolean inGroup = lastGroupInfo != null && lastGroupInfo.groupFormed;
+            String reachableAt = handoffAddress();
+            if (!inGroup) stateRow.setText("●  Waiting for the Wi-Fi Direct group" + bandSuffix());
+            else if (reachableAt.isEmpty()) stateRow.setText("●  No address yet" + bandSuffix());
+            else stateRow.setText("●  Reachable at " + reachableAt + bandSuffix());
             stateRow.setTextColor(success());
             card.addView(stateRow);
             if (connected) {
@@ -2301,7 +2315,7 @@ public class AemTransferActivity extends Activity {
         value.setPadding(dp(10), dp(9), dp(10), dp(9));
         value.setBackground(rounded(withAlpha(accent(), 14), 12, withAlpha(accent(), 70)));
         parent.addView(value, new LinearLayout.LayoutParams(MATCH, WRAP));
-        TextView hint = text("If the other phone cannot find this one, it can paste this code instead of scanning.", 10.5f, muted());
+        TextView hint = text("Five characters. On the other phone: pick this phone in the list, then type this code. It replaces a receiver record that never arrived.", 10.5f, muted());
         hint.setPadding(0, dp(6), 0, 0);
         parent.addView(hint);
         LinearLayout actions = new LinearLayout(this);
@@ -2339,32 +2353,48 @@ public class AemTransferActivity extends Activity {
         parent.addView(actions, new LinearLayout.LayoutParams(MATCH, WRAP));
     }
 
-    /** The sender's way in when discovery finds nothing. */
+    /** The sender's way in when discovery finds nothing, or found a phone it cannot read. */
     private void promptForCode() {
+        promptForCode(null);
+    }
+
+    /**
+     * @param peer the listed phone this code is for, or null when the person is typing
+     *             a code before any phone has been found.
+     */
+    private void promptForCode(final Peer peer) {
+        codePeer = peer;
         final EditText input = new EditText(this);
-        input.setHint("aem1:192.168.49.1:38177:…");
-        input.setSingleLine(false);
-        input.setTextSize(11.5f);
+        input.setHint("K7 M2 Q");
+        input.setSingleLine(true);
+        input.setTextSize(20f);
+        input.setGravity(Gravity.CENTER);
         input.setTypeface(Typeface.MONOSPACE);
         input.setTextColor(ink());
         input.setHintTextColor(muted());
-        input.setPadding(dp(14), dp(10), dp(14), dp(10));
+        input.setPadding(dp(14), dp(12), dp(14), dp(12));
         try {
             android.content.ClipboardManager clipboard =
                     (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             if (clipboard != null && clipboard.hasPrimaryClip() && clipboard.getPrimaryClip() != null
                     && clipboard.getPrimaryClip().getItemCount() > 0) {
                 CharSequence pasted = clipboard.getPrimaryClip().getItemAt(0).coerceToText(this);
-                if (pasted != null && pasted.toString().indexOf("aem1:") >= 0) input.setText(pasted.toString().trim());
+                if (pasted != null && ShortCode.valid(pasted.toString())) input.setText(ShortCode.format(pasted.toString()));
             }
         } catch (Exception ignored) { }
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(input, new ScrollView.LayoutParams(MATCH, WRAP));
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setPadding(dp(20), dp(6), dp(20), dp(2));
+        shell.addView(input, new LinearLayout.LayoutParams(MATCH, WRAP));
+        TextView note = text(peer == null
+                ? "Tap the receiving phone in the list first. The code says which phone; the list says how to reach it."
+                : "Type the five-character code shown on " + peer.name + ".", 10.5f, muted());
+        note.setPadding(0, dp(8), 0, 0);
+        shell.addView(note);
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Connect with a code")
-                .setMessage("On the receiving phone: Transfer → Receive → Start receiving. Copy the code shown there and paste it below.")
-                .setView(scroll)
-                .setPositiveButton("Connect", new android.content.DialogInterface.OnClickListener() {
+                .setTitle(peer == null ? "Connect with a code" : "Code for " + peer.name)
+                .setView(shell)
+                .setPositiveButton("Send", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface ignored, int which) {
                         connectWithCode(input.getText() == null ? "" : input.getText().toString());
                     }
@@ -2390,7 +2420,7 @@ public class AemTransferActivity extends Activity {
             @Override public void onClick(View view) {
                 // A fresh token invalidates the old code, so a phone that kept the old
                 // one is told to read the new code instead of dialling a dead token.
-                localToken = randomToken();
+                localToken = ShortCode.generate();
                 acceptedTransferId = null;
                 acceptedHost = null;
                 try { if (p2p != null && p2pChannel != null && localService != null) p2p.removeLocalService(p2pChannel, localService, noop()); } catch (Exception ignored) { }
@@ -2639,6 +2669,16 @@ public class AemTransferActivity extends Activity {
         content.addView(stop, new LinearLayout.LayoutParams(MATCH, dp(42)));
     }
 
+    /**
+     * One nearby phone.
+     *
+     * A phone in this list is never a dead end. Before this, a device whose DNS-SD TXT
+     * record had not arrived was listed as "Waiting" with a disabled Send button and
+     * nothing the person could do from that card — which is exactly the "I can see it
+     * but cannot send" report. If the record is missing, the card offers the receiver's
+     * five-character code instead, which is the one thing that turns a listed device
+     * into a working send.
+     */
     private View peerCard(final Peer peer) {
         LinearLayout card = card();
         card.setPadding(dp(14), dp(12), dp(12), dp(12));
@@ -2657,21 +2697,40 @@ public class AemTransferActivity extends Activity {
         texts.addView(name);
         boolean isFallback = peer.token == null || peer.token.trim().isEmpty();
         boolean canSend = peer.compatible && !isFallback;
-        TextView meta = text(isFallback ? "Waiting for AEM receiver record" : (peer.compatible ? "AEM Transfer · ready" : "Needs a matching AEM version"), 10.5f, isFallback ? warning() : (peer.compatible ? success() : warning()));
+        String metaText = isFallback
+                ? "AEM could not read this phone's record"
+                : (peer.compatible ? "AEM Transfer · ready" : "Needs a matching AEM version");
+        TextView meta = text(metaText, 10.5f, isFallback ? warning() : (peer.compatible ? success() : warning()));
         texts.addView(meta);
         row.addView(texts, new LinearLayout.LayoutParams(0, WRAP, 1f));
 
-        TextView send = pill(isFallback ? "Waiting" : (peer.compatible ? "Send" : "Unavailable"), canSend, 36);
-        send.setEnabled(canSend);
-        if (!canSend) send.setAlpha(0.6f);
+        TextView send = pill(isFallback ? "Use code" : (peer.compatible ? "Send" : "Unavailable"), canSend || isFallback, 36);
+        send.setEnabled(canSend || isFallback);
+        if (!canSend) send.setAlpha(isFallback ? 1f : 0.6f);
+        final Runnable action = new Runnable() {
+            @Override public void run() {
+                codePeer = peer;
+                if (peer.token == null || peer.token.trim().isEmpty()) promptForCode(peer);
+                else connectToPeer(peer);
+            }
+        };
         send.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View view) { connectToPeer(peer); }
+            @Override public void onClick(View view) { action.run(); }
         });
         row.addView(send, new LinearLayout.LayoutParams(WRAP, dp(36)));
-
         card.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+        // Tapping anywhere on the card does what the button does, so the phone is not
+        // unreachable just because the button was hard to hit.
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { action.run(); }
+        });
+
         if (isFallback) {
-            TextView hint = text("This phone was found by Wi-Fi Direct, but AEM has not received its receiver record and session token. Keep the other phone on Receive → Listening, wait for AEM Transfer · ready, then scan again. AEM cannot send securely without that record.", 10.5f, secondary());
+            TextView hint = text("Android listed this phone but AEM never received its receiver record. On that phone, read the five-character code under Receive and enter it here — that is enough to send.", 10.5f, secondary());
+            hint.setPadding(0, dp(8), 0, 0);
+            card.addView(hint);
+        } else if (!peer.compatible) {
+            TextView hint = text("Both phones need the same transfer protocol. Update AEM on the other phone, then scan again.", 10.5f, secondary());
             hint.setPadding(0, dp(8), 0, 0);
             card.addView(hint);
         }
@@ -3219,6 +3278,10 @@ public class AemTransferActivity extends Activity {
                 } else if (WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION.equals(action)) {
                     if (p2p != null && p2pChannel != null && hasNearbyPermission()) {
                         try { p2p.requestPeers(p2pChannel, peerListListener); } catch (Exception ignored) {}
+                        // A receiver is only useful once it has a group, and several ROMs
+                        // never deliver the connection-info callback after createGroup().
+                        // Ask directly, and refresh the advertised address with it.
+                        if (!senderRole && receiveArmed) requestReceiverGroupInfo();
                     }
                 } else if (WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION.equals(action)) {
                     int discoveryState = intent.getIntExtra(WifiP2pManager.EXTRA_DISCOVERY_STATE, -1);
@@ -3395,6 +3458,9 @@ public class AemTransferActivity extends Activity {
                             receivePreparing = false;
                             render();
                         }
+                        // The group exists now, so the record can stick. This is the point
+                        // where the other phone becomes able to see this one at all.
+                        if (info.groupFormed && localService == null && receiveArmed) advertiseReceiver();
                         refreshReceiverGroupState();
                         return;
                     }
@@ -3417,7 +3483,16 @@ public class AemTransferActivity extends Activity {
                             return;
                         }
                         logTiming("sender_p2p_both_owners", "reports=" + ownerReports);
-                        failLink("Android gave this phone the Wi-Fi Direct host role twice. Turn Wi-Fi Direct off and on, then scan again.");
+                        // Android will not let this phone be the client. Do not dead-end:
+                        // the receiver's code path does not depend on who owns the group
+                        // once the two phones are on the same link, so offer it here.
+                        failLink("Android gave this phone the Wi-Fi Direct host role twice, so it cannot dial the other phone.");
+                        final Peer ownerPeer = connectPeer;
+                        showBanner("Could not become the connecting phone",
+                                "Android keeps making this phone the Wi-Fi Direct host. On the other phone keep Receive on, then enter its five-character code.",
+                                TONE_WARNING, 0, "Enter code", new Runnable() {
+                                    @Override public void run() { promptForCode(ownerPeer); }
+                                });
                         return;
                     }
                     String host = info.groupOwnerAddress == null ? null : info.groupOwnerAddress.getHostAddress();
@@ -3453,8 +3528,33 @@ public class AemTransferActivity extends Activity {
             logTiming("sender_p2p_connect_timeout", "elapsed_ms=" + elapsedMillisSince(p2pConnectStartedAt)
                     + " owner_reports=" + ownerReports);
             failLink(linkFailureText("timeout"));
+            final Peer timedOutPeer = connectPeer;
+            showBanner("The link did not come up",
+                    "Wi-Fi Direct did not finish joining these phones. Try again, or enter the five-character code from the receiving phone.",
+                    TONE_WARNING, 0, "Enter code", new Runnable() {
+                        @Override public void run() { promptForCode(timedOutPeer); }
+                    });
         }
     };
+
+    /**
+     * The address a sender would have to dial to reach this phone, or "" when there is
+     * none yet. A 169.254.x.x address is what Android assigns when DHCP never answered;
+     * it is never reachable from the other phone, so it is reported as no address
+     * rather than printed as if it worked.
+     */
+    private String handoffAddress() {
+        String[] candidates = {groupOwnerAddress, localWifiAddress()};
+        for (String candidate : candidates) {
+            if (candidate == null) continue;
+            String address = candidate.trim();
+            if (address.isEmpty() || "0.0.0.0".equals(address) || "255.255.255.255".equals(address)) continue;
+            if (address.startsWith("169.254.")) continue;
+            if (address.indexOf('.') < 0) continue;
+            return address;
+        }
+        return "";
+    }
 
     /**
      * The only thing the screen may say about the band. A measured 5 GHz link is the
@@ -3489,6 +3589,38 @@ public class AemTransferActivity extends Activity {
             // A sender that can see the group can also say whether it is on the fast band.
             if ("Transfer".equals(section)) render();
         } catch (Throwable ignored) { }
+    }
+
+    /**
+     * Ask Android for the receiver's own group, and use the answer to advertise and to
+     * publish the address. Several ROMs call `createGroup`'s listener but never deliver
+     * a connection-info callback for the receiver, which left the record unadvertised and
+     * the address unpublished — "the other phone cannot see mine".
+     */
+    private void requestReceiverGroupInfo() {
+        if (p2p == null || p2pChannel == null || !hasNearbyPermission()) return;
+        if (receiverGroupPolling) return;
+        receiverGroupPolling = true;
+        try {
+            p2p.requestGroupInfo(p2pChannel, new WifiP2pManager.GroupInfoListener() {
+                @Override public void onGroupInfoAvailable(WifiP2pGroup group) {
+                    receiverGroupPolling = false;
+                    if (group == null) {
+                        logTiming("receiver_group_missing", "armed=" + receiveArmed);
+                        return;
+                    }
+                    if (groupOwnerAddress == null && group.isGroupOwner()) {
+                        String own = localWifiAddress();
+                        if (own != null && !own.isEmpty()) groupOwnerAddress = own;
+                    }
+                    readGroupBand(group);
+                    if (localService == null && receiveArmed) advertiseReceiver();
+                    if ("Transfer".equals(section)) render();
+                }
+            });
+        } catch (Exception error) {
+            receiverGroupPolling = false;
+        }
     }
 
     private void refreshReceiverGroupState() {
@@ -3861,10 +3993,22 @@ public class AemTransferActivity extends Activity {
      * grants nothing new: it is only honoured while that phone is receiving.
      */
     private void connectWithCode(String raw) {
-        ManualCode code = ManualCode.parse(raw);
-        if (code == null) {
-            showBanner("That code is not valid", "Check the code on the receiving phone: it starts with aem1 and is shown while Receive is on.", TONE_DANGER, 7000);
+        if (!ShortCode.valid(raw)) {
+            showBanner("That code is not valid", "A connect code is five characters, like K7 M2 Q, and is shown on the receiving phone while Receive is on.", TONE_DANGER, 7000);
             logTiming("sender_manual_code_invalid", "length=" + (raw == null ? 0 : raw.length()));
+            return;
+        }
+        String code = ShortCode.normalise(raw);
+        // The code says *which* phone, never *how to reach* it: a phone that has not
+        // joined the receiver's Wi-Fi Direct group cannot dial its address at all.
+        Peer target = codePeer;
+        if (target == null && peers.size() == 1) target = peers.values().iterator().next();
+        if (target == null) {
+            showBanner("Pick the receiving phone first", peers.isEmpty()
+                    ? "No nearby phone is listed yet. On the receiving phone keep Receive on, then scan again here."
+                    : "Tap the receiving phone in the list, then enter its code. The code says which phone; the list says how to reach it.",
+                    TONE_WARNING, 9000);
+            logTiming("sender_manual_code_no_peer", "peers=" + peers.size());
             return;
         }
         if (selected.isEmpty()) {
@@ -3877,33 +4021,30 @@ public class AemTransferActivity extends Activity {
             toast("A transfer is already running");
             return;
         }
-        logTiming("sender_manual_code", "port=" + code.port + " address_present=true");
-        remoteToken = code.token;
-        remoteName = code.name;
-        senderRole = true;
-        manualHost = code.address;
-        manualPort = code.port;
-        sessionActive.set(true);
-        nearby = false;
-        scanning = false;
-        stopDiscovery();
-        // No group is needed when the receiver is already reachable on the address in
-        // the code (for example a receiver that is the group owner on a live link).
-        // Try the direct route first; Wi-Fi Direct is only opened when it cannot work.
-        showTransferBanner("Connecting with code", "Signing in to " + code.name + "…", 0, false);
-        ui.postDelayed(new Runnable() {
-            @Override public void run() {
-                if (senderRole && sessionActive.get()) startSendingSelection();
-            }
-        }, 400L);
+        logTiming("sender_manual_code", "code_length=5 peer_listed=true");
+        // The typed code replaces whatever the TXT record carried. This is the case the
+        // code exists for: the device is listed but its token never arrived.
+        Peer typed = new Peer(target.address, target.name, code, true);
+        connectPeer = typed;
+        remoteToken = code;
+        remoteName = target.name;
+        peers.put(target.address, typed);
+        connectToPeer(typed);
     }
 
     /** The handoff a receiver shows: group address, port and the live session token. */
+    /**
+     * The five-character code, spaced for reading aloud ("K7 M2 Q").
+     *
+     * It deliberately no longer contains an address or a port: a phone that has not
+     * joined this Wi-Fi Direct group cannot reach this address at all, so printing one
+     * only produced dials that could never work — and it made the code far too long to
+     * type. The sender picks this phone from its list and types this code to prove it
+     * chose the right phone when the receiver's TXT record never arrived.
+     */
     private String receiverCode() {
-        String address = groupOwnerAddress != null && !groupOwnerAddress.isEmpty() ? groupOwnerAddress : localWifiAddress();
-        if (address == null || address.isEmpty()) return "";
         if (localToken == null || localToken.isEmpty()) return "";
-        return "aem1:" + address + ":" + PORT + ":" + localToken + ":" + deviceName().replaceAll("[\\r\\n:]", " ");
+        return ShortCode.format(localToken);
     }
 
     /** This phone's own address on the Wi-Fi Direct interface, when Android has one. */
@@ -4156,11 +4297,18 @@ public class AemTransferActivity extends Activity {
         nearby = false;
         receiving = false;
         receivePreparing = true;
-        localToken = randomToken();
+        // The session token IS the five-character code this phone shows. A longer token
+        // buys nothing here: only members of the Wi-Fi Direct group can reach the port,
+        // and the code is rotated every time Receive arms.
+        localToken = ShortCode.generate();
         if (senderToken == null) senderToken = randomToken();
         startServer();
         receiveArmed = true;
-        advertiseReceiver();
+        advertisementAttempts = 0;
+        // Deliberately NOT advertised yet. A local service added before the group is
+        // formed is dropped by the framework on several ROMs — the sender then sees a
+        // Wi-Fi Direct peer with no AEM record, or nothing at all. Advertise from
+        // onGroupInfoAvailable instead, when the group really exists.
         createReceiverGroup(0);
         render();
     }
@@ -4186,6 +4334,9 @@ public class AemTransferActivity extends Activity {
                     receivePreparing = false;
                     receiving = true;
                     connected = false;
+                    // Ask for the group rather than trusting a callback that some ROMs
+                    // skip, so the record is advertised and the address published.
+                    requestReceiverGroupInfo();
                     AemTransferService.start(AemTransferActivity.this, "Ready to receive", "Waiting for a nearby phone");
                     showBanner("Ready to receive", "This phone is visible as " + deviceName(), TONE_SUCCESS, 5000);
                     // Re-advertise after group creation to ensure TXT propagates (XOS needs this)
@@ -4209,13 +4360,19 @@ public class AemTransferActivity extends Activity {
                     } else {
                         receivePreparing = false;
                         receiving = false;
-                        showBanner("Could not start receiving",
+                        // The server may still be bound; without a group nothing can reach
+                        // it, so close it rather than leave a receiver that looks ready.
+                        closeServer();
+                        lastGroupInfo = null;
+                        groupOwnerAddress = null;
+                        showBanner("Wi-Fi Direct did not start",
                                 reason == WifiP2pManager.BUSY
-                                        ? "Wi-Fi Direct is busy. Turn Wi-Fi off and on, then try again."
-                                        : "Android refused to create the local group (" + reason + ").",
+                                        ? "Wi-Fi Direct is busy — another app or a stale group owns it. Turn Wi-Fi off and on, then try again."
+                                        : "Android refused to create the group (" + reason + "). Turn Wi-Fi off and on, then try again.",
                                 TONE_DANGER, 0, "Try again", new Runnable() {
                                     @Override public void run() { startReceivingFlow(); }
                                 });
+                        logTiming("receiver_group_create_gave_up", "reason=" + reason);
                         render();
                     }
                 }
@@ -4243,12 +4400,29 @@ public class AemTransferActivity extends Activity {
             localService = WifiP2pDnsSdServiceInfo.newInstance(instance, "_aemtransfer._tcp", record);
             p2p.addLocalService(p2pChannel, localService, new WifiP2pManager.ActionListener() {
                 @Override public void onSuccess() {
+                    advertisementAttempts = 0;
                     logTiming("receiver_service_advertised", "protocol=" + PROTOCOL);
+                    showBanner("Visible to other phones", "This phone is advertising as " + deviceName() + ".", TONE_SUCCESS, 4000);
+                    render();
                 }
                 @Override public void onFailure(int reason) {
                     logTiming("receiver_service_advertisement_failed", "reason=" + reason);
                     localService = null;
-                    showBanner("Not visible to nearby phones", "Android could not advertise this device (" + reason + "). Tap Receive to retry.", TONE_WARNING, 8000);
+                    // BUSY here usually means "the group is not ready yet", and the
+                    // framework does not retry for us; a dropped advertisement is the
+                    // "other phone cannot see mine" report. Retry briefly, then say so.
+                    if (receiveArmed && advertisementAttempts < MAX_ADVERTISEMENT_ATTEMPTS) {
+                        advertisementAttempts++;
+                        ui.postDelayed(new Runnable() {
+                            @Override public void run() {
+                                if (receiveArmed && localService == null) advertiseReceiver();
+                            }
+                        }, 1500L * advertisementAttempts);
+                        return;
+                    }
+                    showBanner("Not visible to nearby phones",
+                            "Android could not advertise this device (" + reason + "). The other phone can still connect with the five-character code.",
+                            TONE_WARNING, 9000);
                 }
             });
         } catch (Exception error) {

@@ -123,10 +123,11 @@ has no receiver token and is intentionally not a valid Send target.
    `Downloads/AEM Transfer/.resume/`, verified, and moved into
    `Downloads/AEM Transfer/`. Duplicate names become `name (1).ext`.
 
-5. The receive card shows a **connect code** — `aem1:<address>:<port>:<token>:<name>` — with
-   Copy and Share. A phone that cannot see this device on the network can paste or type the code
-   and connect anyway; the code carries the live session token, so it stops working when receiving
-   stops or the token is rotated.
+5. The receive card shows a **five-character connect code** (for example `K7 M2 Q`) with Copy
+   and Share, and a **Reachable at 192.168.49.1** line. The code is the receiver's session token:
+   it says *which* phone to send to, and it only works while Receive is on. It deliberately
+   carries no address — a phone that has not joined this Wi-Fi Direct group cannot dial the
+   receiver's address anyway, so an address in the code only produced dials that could never work.
 6. If the sending phone reports it cannot connect, the receive card offers **Re-offer to phones**
    (rotates the token and re-advertises, so a stale code is replaced) and **Rebind receiver**
    (recreates the server socket if the port was lost). Committed bytes are kept either way.
@@ -289,7 +290,9 @@ Current branch: Devices provides explicit Android-authorized ADB discovery, veri
 | Symptom | Likely cause |
 | --- | --- |
 | "Wi-Fi Direct is busy" | Another app owns a P2P group. Toggle Wi-Fi and retry. |
-| Receiver missing from the list, or the other phone never appears | Use the **connect code** on the receiving phone: Copy/Share it, then paste it into the sender's "Connect with a code" field. This skips discovery entirely and works when DNS-SD or the peer list is empty. If the code is rejected, the token has rotated — copy a fresh code. |
+| Receiver missing from the list, or the other phone never appears | This is what the code cannot fix, and the docs used to claim otherwise: a phone that is not on the same Wi-Fi Direct link cannot dial the receiver's address whatever it types. Fix the discovery leg instead — on the receiving phone stop and start Receive so the record is advertised after the group exists, then Scan again. The receiver now says **Waiting for the Wi-Fi Direct group** or **No address yet** rather than a bare "Listening" when it cannot be reached. |
+| "I see the phone but Send does nothing" | If the card says **AEM could not read this phone's record**, Android listed the device but never delivered its AEM record: tap **Use code** on that card and type the receiver's five characters. Before this, that card's button was simply disabled with no way forward. |
+| The code is rejected | A code is five characters from `0-9A-Z` minus I, L, O and U. Spaces, dashes and lower case are fine, and O/I/L/U are read as 0/1/1/V. Codes rotate every time Receive arms, so copy a fresh one. A code only works for the phone you tapped in the list — it says which phone, the list says how to reach it. |
 | "2.4 GHz" shown next to Listening | The label is a measurement, not a setting. Android's public Wi-Fi Direct API cannot be asked for a band (`groupOwnerBand` is hidden), so AEM reports the band the group actually negotiated. 2.4 GHz usually means the framework chose it, for example because the other phone has no 5 GHz radio. "High speed" only ever appears for a link measured on 5 GHz; "band on Android 10+" means the phone is too old to report it at all. |
 | The sending phone says it cannot connect | On the receiving phone use **Re-offer to phones** (new token + re-advertise) or **Rebind receiver** (recreates the server socket). Already-received bytes are kept and the resend resumes. |
 | Receiver missing from the list | Confirm the intended receiving phone shows **Receive → Listening**, keep Location on and permission granted on pre-Android 13 phones, wait 10 seconds, then rescan. A generic “Waiting” peer means Android has not delivered the AEM receiver record/token yet; it cannot be used to send. |
