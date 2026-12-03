@@ -82,6 +82,13 @@ check("Android notifications and background downloads are wired", () => {
     if (!activity.includes(guard)) throw new Error(`the transfer link lost ${guard}`);
   if (/role mismatch/i.test(activity) && !/role_mismatch/.test(activity))
     throw new Error("a role difference must be handled, not reported as a failure");
+  const parity = fs.readFileSync("src/domain/transferParity.ts", "utf8");
+  const parityMirror = fs.readFileSync("electron/transfer/transferParity.ts", "utf8");
+  if (parity !== parityMirror) throw new Error("electron/transfer/transferParity.ts must mirror src/domain/transferParity.ts");
+  if (!fs.existsSync("docs/transfer-reliability.md")) throw new Error("the reliability audit is missing");
+  for (const guard of ["REQUIREMENTS", "scoreCoverage", "openGaps"])
+    if (!parity.includes(guard)) throw new Error(`the reliability audit lost ${guard}`);
+
   const linkRules = fs.readFileSync("src/domain/linkFailure.ts", "utf8");
   const linkMirror = fs.readFileSync("electron/transfer/linkFailure.ts", "utf8");
   if (linkRules !== linkMirror) throw new Error("electron/transfer/linkFailure.ts must mirror src/domain/linkFailure.ts");

@@ -1,0 +1,222 @@
+/**
+ * Reliability checklist for a nearby-device transfer, and how AEM scores on it.
+ *
+ * This exists because "is our transfer as reliable as Xender?" is a question that
+ * deserves evidence rather than an opinion. Each item below is something users
+ * actually hit with transfer apps — Xender, SHAREit, LocalSend all have a public
+ * trail of these failures (screen-off kills, no resume after a drop, one sender at
+ * a time, "cannot find the phone" with no fallback pairing) — and each item says
+ * what AEM does, in one of three honest states:
+ *
+ *  - covered: implemented here, and pinned by a test or a build check;
+ *  - partial: implemented with a real, stated limitation;
+ *  - missing: not implemented.
+ *
+ * `tests/transfer-parity.test.mjs` asserts that "covered" entries stay implemented
+ * by looking for their evidence in the native sources, so this table cannot rot.
+ */
+
+export type Coverage = 'covered' | 'partial' | 'missing';
+
+export type Area =
+  | 'discovery'
+  | 'link'
+  | 'transfer'
+  | 'interruption'
+  | 'background'
+  | 'throughput'
+  | 'consent';
+
+export interface Requirement {
+  id: string;
+  area: Area;
+  /** What a user needs, phrased as the failure they would notice. */
+  need: string;
+  coverage: Coverage;
+  /** What AEM actually does, and the limit if there is one. */
+  behaviour: string;
+  /** Token(s) that must exist in the native sources; first match wins. */
+  evidence: string[];
+  /** Source files the evidence is looked for in (relative to the repo root). */
+  where: string[];
+}
+
+export const REQUIREMENTS: Requirement[] = [
+  {
+    id: 'find-receiver',
+    area: 'discovery',
+    need: 'The sender finds the receiving phone without a fallback that assumes identical ROMs',
+    coverage: 'covered',
+    behaviour:
+      'DNS-SD service discovery plus a legacy Wi-Fi Direct peer fallback; discovery is re-requested every ~2.8 s and the peer list is kept when TXT records are slow.',
+    evidence: ['_aemtransfer._tcp', 'scheduleDiscoveryLoop', 'WIFI_P2P_PEERS_CHANGED_ACTION'],
+    where: ['native/AemTransferActivity.java'],
+  },
+  {
+    id: 'manual-fallback',
+    area: 'discovery',
+    need: 'When discovery fails, the user can still connect without scanning again',
+    coverage: 'partial',
+    behaviour:
+      'A retry action is offered on every discovery failure and the peer list is kept; there is no QR/manual-address pairing, so a phone whose discovery never works cannot be reached. Xender, LocalSend and Quick Share all offer a manual or QR fallback.',
+    evidence: ['scan again', 'Try again'],
+    where: ['native/AemTransferActivity.java'],
+  },
+  {
+    id: 'group-role',
+    area: 'link',
+    need: 'Either phone may end up hosting the link',
+    coverage: 'covered',
+    behaviour:
+      'A sender that Android makes the group owner renegotiates twice instead of failing, a missing owner address is re-requested, and a receiver accepts even when the sender owns the group.',
+    evidence: ['MAX_GROUP_RENEGOTIATIONS', 'renegotiateAsClient', 'receiver_accepted_as_client'],
+    where: ['native/AemTransferActivity.java'],
+  },
+  {
+    id: 'resume-after-drop',
+    area: 'interruption',
+    need: 'A dropped link resumes instead of restarting the file',
+    coverage: 'covered',
+    behaviour:
+      'The sender retries with the same transfer id; the receiver answers with committed offsets and the sender continues from them. A link blip gets two extra attempts so it does not spend the budget meant for a broken transfer.',
+    evidence: ['sender_resumable_retry', 'MAX_RESUMABLE_BLIPS', 'offsets[index] = in.readLong()'],
+    where: ['native/AemTransferActivity.java'],
+  },
+  {
+    id: 'receiver-retry',
+    area: 'interruption',
+    need: 'The receiving side also retries, not only the sender',
+    coverage: 'missing',
+    behaviour:
+      'The receiver serves what the sender dials, so it has nothing to retry by itself: if the sender gives up, the receive stops until the sender starts again. The screen explains this and keeps the committed bytes.',
+    evidence: [],
+    where: [],
+  },
+  {
+    id: 'screen-on',
+    area: 'interruption',
+    need: 'A transfer survives the screen turning off',
+    coverage: 'covered',
+    behaviour:
+      'The screen is kept awake for the duration of a send (FLAG_KEEP_SCREEN_ON), the receiving session runs in a data-sync foreground service, and the service is refreshed from the shared row so the OS does not freeze the process.',
+    evidence: ['FLAG_KEEP_SCREEN_ON', 'startForeground'],
+    where: ['native/AemTransferActivity.java', 'native/AemTransferService.java'],
+  },
+  {
+    id: 'screen-off-receive',
+    area: 'interruption',
+    need: 'A receive survives the screen turning off',
+    coverage: 'partial',
+    behaviour:
+      'Receiving runs in the foreground service, but the activity still clears KEEP_SCREEN_ON outside a send, so a receive with the screen off relies on the service alone. Xender explicitly asks users to keep the screen on and unoptimised; AEM should not rely on that instruction.',
+    evidence: ['clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)'],
+    where: ['native/AemTransferActivity.java'],
+  },
+  {
+    id: 'background-download',
+    area: 'background',
+    need: 'An app download keeps running when AEM is not in front',
+    coverage: 'covered',
+    behaviour:
+      'A data-sync foreground service starts before the first byte, a partial wake lock is held for the download and released on every exit path, and an honest warning is shown if Android refuses the service.',
+    evidence: ['ensureBackgroundWork', 'PARTIAL_WAKE_LOCK', 'downloadWarning'],
+    where: ['native/AemInstallerPlugin.java'],
+  },
+  {
+    id: 'speed-eta',
+    area: 'throughput',
+    need: 'Progress shows speed and time remaining, not just a bar',
+    coverage: 'covered',
+    behaviour:
+      'A smoothed byte rate is shown for both send and receive; the shared row carries percent, bytes and stage so the notification and the app agree.',
+    evidence: ['SpeedMeter', 'MB/s'],
+    where: ['native/AemTransferActivity.java'],
+  },
+  {
+    id: 'five-ghz',
+    area: 'throughput',
+    need: 'The link can use the faster 5 GHz band when both phones support it',
+    coverage: 'missing',
+    behaviour:
+      'The group is created with the framework default band selection. Xender exposes a "High Speed Mode" that moves the Wi-Fi Direct group to 5 GHz; AEM picks whichever band Android chooses, which on some pairs is 2.4 GHz and markedly slower.',
+    evidence: [],
+    where: [],
+  },
+  {
+    id: 'large-batches',
+    area: 'throughput',
+    need: 'A batch of many files does not crash or stall',
+    coverage: 'partial',
+    behaviour:
+      'Up to 2000 items per transfer with bounded names and sizes, streamed item by item with per-file rows; there is no published evidence of a 500-small-file or 10 GB run on hardware.',
+    evidence: ['itemCount', '2000'],
+    where: ['native/AemTransferActivity.java'],
+  },
+  {
+    id: 'concurrent-senders',
+    area: 'throughput',
+    need: 'More than one phone can send at the same time',
+    coverage: 'missing',
+    behaviour:
+      'A receiver accepts one inbound connection at a time (`incomingBusy`); a second sender is refused with "another transfer is already in progress". Xender advertises multi-device receive.',
+    evidence: [],
+    where: ['native/AemTransferActivity.java'],
+  },
+  {
+    id: 'consent',
+    area: 'consent',
+    need: 'Nothing is received without the receiver accepting it, and the claim is bounded',
+    coverage: 'covered',
+    behaviour:
+      'A session token is required and only advertised while receiving, the receiver accepts per transfer, paths are sanitised, and every file is SHA-256 verified before it is moved into place.',
+    evidence: ['receiverToken', 'sanitize', 'SHA-256'],
+    where: ['native/AemTransferActivity.java'],
+  },
+  {
+    id: 'honest-failures',
+    area: 'consent',
+    need: 'A failure names the stage and the next action instead of blaming distance',
+    coverage: 'covered',
+    behaviour:
+      'Refused / timeout / link dropped / port busy / storage / declined each get their own sentence and action, and the reason is logged for a bug report.',
+    evidence: ['linkFailureText', 'p2p_group_info'],
+    where: ['native/AemTransferActivity.java'],
+  },
+];
+
+export interface Score {
+  covered: number;
+  partial: number;
+  missing: number;
+  total: number;
+  /** Weighted reliability: covered counts 1, partial 0.5. */
+  score: number;
+}
+
+/** The score, so a regression in coverage is visible as a number that moved. */
+export function scoreCoverage(requirements: Requirement[] = REQUIREMENTS): Score {
+  let covered = 0;
+  let partial = 0;
+  let missing = 0;
+  for (const requirement of requirements) {
+    if (requirement.coverage === 'covered') covered++;
+    else if (requirement.coverage === 'partial') partial++;
+    else missing++;
+  }
+  const total = requirements.length;
+  return {
+    covered,
+    partial,
+    missing,
+    total,
+    score: total === 0 ? 0 : Math.round(((covered + partial * 0.5) / total) * 100) / 100,
+  };
+}
+
+/** The gaps worth fixing next, most consequential first. */
+export function openGaps(requirements: Requirement[] = REQUIREMENTS): Requirement[] {
+  const weight = (r: Requirement) => (r.coverage === 'missing' ? 0 : 1);
+  return requirements
+    .filter((r) => r.coverage !== 'covered')
+    .sort((a, b) => weight(a) - weight(b) || a.id.localeCompare(b.id));
+}
