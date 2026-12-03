@@ -1,3 +1,6 @@
+> **Transport first:** read [Why AEM used Wi-Fi Direct, and what it uses now](transfer-transport.md).
+> The default is now the Wi-Fi network both phones already share; Wi-Fi Direct is the fallback.
+>
 > Three separate local channels. For the generic desktop ↔ phone/browser HTTPS companion, see
 > Reliability audit against Xender: [transfer-reliability.md](transfer-reliability.md).
 > For the generic desktop ↔ phone/browser HTTPS companion, see [LAN transfer](lan-transfer.md); for AEM
@@ -112,9 +115,13 @@ has no receiver token and is intentionally not a valid Send target.
 
 ## Receive flow
 
-1. **Start receiving** binds the local server, creates the Wi-Fi Direct group
-   (the receiver is the group owner) and advertises the DNS-SD record with a
-   fresh 32-character session token.
+0. **On this Wi-Fi** (the simple path, no Wi-Fi Direct): the receive screen opens a socket on
+   the local network and shows the address plus a five-character code. Any phone on the same
+   Wi-Fi sends to it by typing both. Nothing is negotiated, so there is no group to wait for.
+
+1. **Start receiving** (Wi-Fi Direct, kept for when there is no shared network) binds the local
+   server, creates the Wi-Fi Direct group (the receiver is the group owner) and advertises the
+   DNS-SD record with a fresh five-character session token.
 2. A foreground service keeps the receive session alive when AEM is backgrounded
    and shows a live notification that opens Transfer.
 3. Every incoming connection must present the current session token and a

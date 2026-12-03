@@ -274,6 +274,49 @@ def api_shape_problems(path: pathlib.Path, tree) -> list[str]:
 
 
 
+CHECKED_THROWERS = {
+    # call: (exception it throws, what a method must do about it)
+    ("MessageDigest", "getInstance"): "java.security.NoSuchAlgorithmException",
+}
+
+
+def checked_exception_problems(path: pathlib.Path, tree) -> list[str]:
+    """A checked exception that is neither caught nor declared is a compile error.
+
+    Two javac-only failures on this project were both this shape: a
+    MessageDigest.getInstance() inside a helper declared `throws IOException`, which reads
+    as if it were handled because every caller sits in an I/O path.
+    """
+    problems: list[str] = []
+    for _, method in tree.filter(javalang.tree.MethodDeclaration):
+        body = method.body or []
+        declared = {getattr(item, "name", str(item)).split(".")[-1] for item in (method.throws or [])}
+        inside_try: set[int] = set()
+        for statement in body:
+            if not isinstance(statement, javalang.tree.TryStatement):
+                continue
+            for node in (statement.block or []):
+                for _, invocation in node.filter(javalang.tree.MethodInvocation):
+                    inside_try.add(id(invocation))
+            for handler in (statement.catches or []):
+                for node in (handler.block or []):
+                    for _, invocation in node.filter(javalang.tree.MethodInvocation):
+                        inside_try.add(id(invocation))
+        for statement in body:
+            for _, call in statement.filter(javalang.tree.MethodInvocation):
+                qualified = call.qualifier or ""
+                for (owner, name), exception in CHECKED_THROWERS.items():
+                    if call.member != name or not qualified.endswith(owner):
+                        continue
+                    if exception.split(".")[-1] in declared or id(call) in inside_try:
+                        continue
+                    problems.append(
+                        f"{path.name}: {method.name} calls {owner}.{name} without catching or declaring "
+                        f"{exception.split('.')[-1]}"
+                    )
+    return problems
+
+
 def catch_scope_problems(path: pathlib.Path, tree) -> list[str]:
     """A local declared inside a try but used in its catch/finally cannot compile.
 
@@ -330,6 +373,7 @@ def main() -> int:
             tree = javalang.parse.parse(path.read_text(encoding="utf-8"))
             problems.extend(api_shape_problems(path, tree))
             problems.extend(catch_scope_problems(path, tree))
+            problems.extend(checked_exception_problems(path, tree))
         except Exception:  # noqa: BLE001 - a parse failure is reported by check()
             pass
 

@@ -1,3 +1,44 @@
+# The simple path: same Wi-Fi first, Wi-Fi Direct as the fallback — 2026-12-01
+
+*"Why is my store using Wi-Fi Direct and not the simple process?"* Because it only ever had Wi-Fi
+Direct. That was a choice made once, early, and never re-examined — and it is the root cause of
+every field report since.
+
+**What the other app does.** Wi-Fi Direct is the peer-to-peer standard behind SHAREit and the
+Android stack itself, and it earns its place when there is no network to share: it forms a private
+group, one phone owns it, the other joins. Google's own guide describes exactly those steps,
+including that `groupOwnerIntent` is only a hint. Everything that made the transfer feel broken —
+one direction working, "I see the phone but cannot send", "the other phone cannot see mine", a
+receiver that says "Listening" while nothing can reach it — is the cost of that transport, not a
+bug in the socket code.
+
+**What AEM does now.** The default is the network both phones are already on. If they share a Wi-Fi
+network (router, office, or one phone's hotspot) they already share a subnet, so one phone opens a
+socket to the other and that is the whole protocol:
+
+- `native/LanTransfer.java` — port 38178, `_aemlan._tcp`, private IPv4 only (`10/8`, `172.16/12`,
+  `192.168/16`), never a public or `169.254.x.x` address; manifest bounds, a SHA-256 per file, and
+  a `.part` file that is the resume point.
+- Receive → **On this Wi-Fi**: one tap, "Reachable at <address>", five-character code.
+- Send → **On this Wi-Fi**: type the address and the code. No group, no owner, no join.
+- Wi-Fi Direct stays directly underneath, labelled *no network needed*, for the case that needs it.
+- `src/domain/lanLink.ts` (+ electron mirror) holds the rules — `isPrivateIPv4`, `readLan`,
+  `lanReadiness`, `routeOrder` — with `tests/lan-link.test.mjs`.
+
+**On the code.** A code is a session token, not a route: it proves the sender reached the phone
+showing it. The old 40-character `aem1:address:port:token:name` version was both too long to type
+and unable to work from a phone that was not already on the receiver's link, which is why it "did
+not work at all". It is five characters now (`K7 M2 Q`), forgiving on input, and it is only offered
+where it can work.
+
+**Verification.** `typecheck`, `typecheck:electron`, `verify`, `test:unit` **164 tests**,
+`check-native-java.py` (14 sources / 54 types / 477 methods) pass; the Android Gradle build on the
+pull request is the compiler gate. **Not** verified on hardware: no LAN transfer has been run on
+two physical phones. Markers: `lan_server_listening`, `lan_send_start`, `lan_item_saved`,
+`lan_transfer_complete`, `lan_code_mismatch`, `lan_send_failed`.
+
+---
+
 # The transfer did not transfer: a field report, four separate bugs — 2026-12-01
 
 Reported from two real phones: *this one sees the other but cannot send*, *the other cannot see
