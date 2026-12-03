@@ -51,13 +51,21 @@ test('the score matches the table and weights partial credit at half', () => {
   assert.equal(score.score, expected);
   // Guard the floor: if a regression drops coverage below this, the audit is out of
   // date and an item that used to work has quietly stopped being covered.
-  assert.ok(score.score >= 0.65, `reliability coverage fell to ${score.score}`);
+  assert.ok(score.score >= 0.9, `reliability coverage fell to ${score.score}`);
+  // Nothing may quietly become "missing" again: a regression must show up as a red test,
+  // not as a smaller number in a doc nobody reads.
+  assert.equal(score.missing, 0, `missing requirements: ${P.openGaps().filter((r) => r.coverage === 'missing').map((r) => r.id).join(', ')}`);
 });
 
 test('the open gaps are the ones a user would hit, and none is silently covered', () => {
   const gaps = P.openGaps().map((r) => r.id);
-  for (const id of ['manual-fallback', 'five-ghz', 'concurrent-senders', 'receiver-retry']) {
-    assert.ok(gaps.includes(id), `${id} is not listed as a gap`);
+  // The one gap that is still genuinely open on this platform. Everything else the first
+  // audit found is now implemented and carries evidence, so it must not be listed here.
+  for (const id of ['five-ghz', 'large-batches']) {
+    assert.ok(gaps.includes(id), `${id} is no longer a gap — update the audit if it was fixed`);
+  }
+  for (const id of ['manual-fallback', 'concurrent-senders', 'receiver-retry']) {
+    assert.ok(!gaps.includes(id), `${id} is fixed but still listed as a gap`);
   }
   // Missing work sorts ahead of partial work.
   const firstPartial = gaps.findIndex((id) => P.REQUIREMENTS.find((r) => r.id === id).coverage === 'partial');
@@ -69,4 +77,17 @@ test('the desktop copy of the audit is byte-identical', () => {
   const renderer = fs.readFileSync('src/domain/transferParity.ts', 'utf8');
   const mirror = fs.readFileSync('electron/transfer/transferParity.ts', 'utf8');
   assert.equal(mirror, renderer, 'electron/transfer/transferParity.ts must be a byte-identical copy of src/domain/transferParity.ts');
+});
+
+test('the audit document quotes the real score and every requirement id', () => {
+  const doc = fs.readFileSync('docs/transfer-reliability.md', 'utf8');
+  const score = P.scoreCoverage();
+  assert.ok(doc.includes(`Score: ${score.score.toFixed(2)}`), `docs/transfer-reliability.md must quote score ${score.score.toFixed(2)}`);
+  assert.ok(
+    doc.includes(`${score.covered} covered, ${score.partial} partial, ${score.missing} missing`),
+    'docs/transfer-reliability.md counts disagree with REQUIREMENTS',
+  );
+  for (const requirement of P.REQUIREMENTS) {
+    assert.ok(doc.includes(requirement.need), `docs/transfer-reliability.md is missing the row for ${requirement.id}`);
+  }
 });

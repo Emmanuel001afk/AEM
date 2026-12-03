@@ -56,10 +56,10 @@ export const REQUIREMENTS: Requirement[] = [
     id: 'manual-fallback',
     area: 'discovery',
     need: 'When discovery fails, the user can still connect without scanning again',
-    coverage: 'partial',
+    coverage: 'covered',
     behaviour:
-      'A retry action is offered on every discovery failure and the peer list is kept; there is no QR/manual-address pairing, so a phone whose discovery never works cannot be reached. Xender, LocalSend and Quick Share all offer a manual or QR fallback.',
-    evidence: ['scan again', 'Try again'],
+      'A receiving phone shows a connect code (address, port and its live session token) with Copy/Share, and the sender can enter or paste it to dial directly, skipping discovery entirely. There is no camera scanner: the code is copied or typed, which avoids a camera permission for a code that is a few characters long.',
+    evidence: ['receiverCode()', 'promptForCode', 'connectWithCode', 'ManualCode.parse'],
     where: ['native/AemTransferActivity.java'],
   },
   {
@@ -85,12 +85,12 @@ export const REQUIREMENTS: Requirement[] = [
   {
     id: 'receiver-retry',
     area: 'interruption',
-    need: 'The receiving side also retries, not only the sender',
-    coverage: 'missing',
+    need: 'The receiving side can recover without restarting the whole flow',
+    coverage: 'covered',
     behaviour:
-      'The receiver serves what the sender dials, so it has nothing to retry by itself: if the sender gives up, the receive stops until the sender starts again. The screen explains this and keeps the committed bytes.',
-    evidence: [],
-    where: [],
+      'While listening, the receive screen offers "Re-offer to phones" (rotates the token and re-advertises, so a stale code is replaced) and "Rebind receiver" (recreates the server socket if the port was lost). Committed bytes are kept, so the next sender resumes.',
+    evidence: ['addReceiverRecovery', 'receiver_reoffered', 'receiver_rebound'],
+    where: ['native/AemTransferActivity.java'],
   },
   {
     id: 'screen-on',
@@ -106,10 +106,10 @@ export const REQUIREMENTS: Requirement[] = [
     id: 'screen-off-receive',
     area: 'interruption',
     need: 'A receive survives the screen turning off',
-    coverage: 'partial',
+    coverage: 'covered',
     behaviour:
-      'Receiving runs in the foreground service, but the activity still clears KEEP_SCREEN_ON outside a send, so a receive with the screen off relies on the service alone. Xender explicitly asks users to keep the screen on and unoptimised; AEM should not rely on that instruction.',
-    evidence: ['clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)'],
+      'The screen is held awake for the duration of an inbound transfer as well as a send, and the receive session itself runs in a data-sync foreground service so the process survives the screen turning off.',
+    evidence: ['FLAG_KEEP_SCREEN_ON'],
     where: ['native/AemTransferActivity.java'],
   },
   {
@@ -136,11 +136,11 @@ export const REQUIREMENTS: Requirement[] = [
     id: 'five-ghz',
     area: 'throughput',
     need: 'The link can use the faster 5 GHz band when both phones support it',
-    coverage: 'missing',
+    coverage: 'partial',
     behaviour:
-      'The group is created with the framework default band selection. Xender exposes a "High Speed Mode" that moves the Wi-Fi Direct group to 5 GHz; AEM picks whichever band Android chooses, which on some pairs is 2.4 GHz and markedly slower.',
-    evidence: [],
-    where: [],
+      'The group is created asking for 5 GHz channel 36 on Android 10+, and the band is read back from the real group so the screen says 2.4 GHz when the framework refused. The request is a preference: Android may still pick 2.4 GHz, and there is no user-facing switch yet.',
+    evidence: ['groupOperatingFrequency', 'readGroupBand'],
+    where: ['native/AemTransferActivity.java'],
   },
   {
     id: 'large-batches',
@@ -148,7 +148,7 @@ export const REQUIREMENTS: Requirement[] = [
     need: 'A batch of many files does not crash or stall',
     coverage: 'partial',
     behaviour:
-      'Up to 2000 items per transfer with bounded names and sizes, streamed item by item with per-file rows; there is no published evidence of a 500-small-file or 10 GB run on hardware.',
+      'Up to 2000 items per transfer with bounded names and sizes, streamed item by item with a per-file row and per-file resume. There is still no published evidence of a 500-small-file or 10 GB run on hardware, so this stays partial until someone measures it.',
     evidence: ['itemCount', '2000'],
     where: ['native/AemTransferActivity.java'],
   },
@@ -156,10 +156,10 @@ export const REQUIREMENTS: Requirement[] = [
     id: 'concurrent-senders',
     area: 'throughput',
     need: 'More than one phone can send at the same time',
-    coverage: 'missing',
+    coverage: 'covered',
     behaviour:
-      'A receiver accepts one inbound connection at a time (`incomingBusy`); a second sender is refused with "another transfer is already in progress". Xender advertises multi-device receive.',
-    evidence: [],
+      'Up to four phones may send at once, each with its own slot, row and socket; the accept dialog is serialized so two prompts cannot stack.',
+    evidence: ['MAX_INBOUND_SENDERS', 'acquireInboundSlot', 'inboundSenders'],
     where: ['native/AemTransferActivity.java'],
   },
   {

@@ -1,3 +1,40 @@
+# Xender parity: closing the audit's gaps — 2026-12-01
+
+The Xender comparison (`docs/transfer-reliability.md`) first scored **0.68** with three items *missing*. That was the
+honest number at the time, and the gaps were real, not documentation gaps. They are now implemented:
+
+- **Manual/QR fallback** — a receiving phone renders an `aem1:<address>:<port>:<token>:<name>` code with Copy/Share;
+  the sender can paste or type it and dial directly, discovery not required. `src/domain/manualConnect.ts` (mirrored in
+  `electron/transfer/manualConnect.ts`) owns the grammar and rejects a short/invalid address, a port below 1024 or above
+  65535, a bad version, an empty token, `0.0.0.0` and `255.255.255.255`, and tolerates scanner prefixes from a copied
+  share sheet. `native/ManualCode.java` mirrors the same rules for the Android side; `tests/manual-connect.test.mjs`
+  pins both. There is deliberately **no camera scanner** — the code is short and typing it avoids a camera permission.
+- **5 GHz high-speed mode** — the group is requested on 5180 MHz (`groupOperatingFrequency`) on API 29+, older phones
+  report `needs_android_10`, and the *real* band is read back from `WifiP2pGroup.getFrequency()` so the UI says 2.4 GHz
+  when the framework refused. No label ever says "high speed" unless the group reports 4900–5925 MHz. There is no
+  user-facing switch yet, which is why this row is **partial**, not covered.
+- **Concurrent senders** — `MAX_INBOUND_SENDERS = 4`, each sender gets its own slot, row and socket; the accept dialog
+  is serialized so two prompts cannot stack, but the transfer sessions do overlap. The old single `incomingBusy` flag
+  that made a second phone get "another transfer is already in progress" is gone.
+- **Screen-off receive** — the receive path now holds `FLAG_KEEP_SCREEN_ON` for the session and releases it in a
+  `finally`, instead of only a send holding it.
+- **Receiver-side recovery** — the receive screen gained "Re-offer to phones" (rotates the live token and
+  re-advertises, so a stale code cannot be dialled) and "Rebind receiver" (recreates the server socket). Committed
+  bytes are kept, so the next sender resumes rather than restarting.
+- **Large batches** stays **partial** on purpose: 2000-item cap, per-file streamed rows and per-file resume exist, but
+  nobody has measured a 500-small-file or 10 GB run on hardware. It is a measurement gap, and it is recorded as one.
+
+**Score now 0.93 — 12 covered, 2 partial, 0 missing.** `tests/transfer-parity.test.mjs` refuses to let the score fall
+below 0.90, refuses any row regressing to *missing*, and now also checks that the numbers and the requirement list in
+`docs/transfer-reliability.md` match `REQUIREMENTS` — the document cannot drift away from the code that justifies it.
+
+**Verification.** `typecheck`, `typecheck:electron`, `verify`, `test:unit` **158 tests**, `check-native-java.py`
+(13 sources / 45 types / 433 methods, every cross-file call resolves) pass. **Not** verified on hardware: the band a
+real pair actually negotiates, four senders at once, and a receive with the screen off are exactly the three things a
+device run should attack first.
+
+---
+
 # Transfer link: removing the device selectivity — 2026-12-01
 
 The Wi-Fi Direct transfer was device- and direction-selective for a structural reason, not a radio one. The sender

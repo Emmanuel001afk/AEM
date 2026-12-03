@@ -123,6 +123,16 @@ has no receiver token and is intentionally not a valid Send target.
    `Downloads/AEM Transfer/.resume/`, verified, and moved into
    `Downloads/AEM Transfer/`. Duplicate names become `name (1).ext`.
 
+5. The receive card shows a **connect code** — `aem1:<address>:<port>:<token>:<name>` — with
+   Copy and Share. A phone that cannot see this device on the network can paste or type the code
+   and connect anyway; the code carries the live session token, so it stops working when receiving
+   stops or the token is rotated.
+6. If the sending phone reports it cannot connect, the receive card offers **Re-offer to phones**
+   (rotates the token and re-advertises, so a stale code is replaced) and **Rebind receiver**
+   (recreates the server socket if the port was lost). Committed bytes are kept either way.
+7. Up to four phones may send at the same time; each gets its own row and socket. Accept dialogs
+   are shown one at a time so two prompts cannot stack, but the transfers themselves overlap.
+
 **Stop receiving** removes the DNS-SD record, tears down the group, closes the
 server and stops the service.
 
@@ -279,6 +289,9 @@ Current branch: Devices provides explicit Android-authorized ADB discovery, veri
 | Symptom | Likely cause |
 | --- | --- |
 | "Wi-Fi Direct is busy" | Another app owns a P2P group. Toggle Wi-Fi and retry. |
+| Receiver missing from the list, or the other phone never appears | Use the **connect code** on the receiving phone: Copy/Share it, then paste it into the sender's "Connect with a code" field. This skips discovery entirely and works when DNS-SD or the peer list is empty. If the code is rejected, the token has rotated — copy a fresh code. |
+| "Band: 2.4 GHz" | The group is requested on 5 GHz on Android 10+ but the framework may still choose 2.4 GHz (for example when the other phone has no 5 GHz radio). The label reports the band the group actually negotiated; it never claims high speed unless the group reports 4900–5925 MHz. |
+| The sending phone says it cannot connect | On the receiving phone use **Re-offer to phones** (new token + re-advertise) or **Rebind receiver** (recreates the server socket). Already-received bytes are kept and the resend resumes. |
 | Receiver missing from the list | Confirm the intended receiving phone shows **Receive → Listening**, keep Location on and permission granted on pre-Android 13 phones, wait 10 seconds, then rescan. A generic “Waiting” peer means Android has not delivered the AEM receiver record/token yet; it cannot be used to send. |
 | Tecno Spark 3 sees nothing next to Infinix | On Tecno: Location ON + Location permission granted (Android 8–12); on Infinix: Nearby permission granted (Android 13+); one phone Receive listening, other Send scanning; <1 m apart. |
 | One direction works, the other does not | The phone that should receive must be on **Receive → Listening**. Only the receiver advertises. AEM 0.2.2x also renegotiates when Android gives the *sending* phone the group-owner role instead of failing, so a role difference is no longer a dead end; if it still fails twice, check `sender_group_renegotiate` / `sender_p2p_both_owners` in the sender log. |
