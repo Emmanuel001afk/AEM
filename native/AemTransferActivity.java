@@ -4626,7 +4626,7 @@ public class AemTransferActivity extends Activity {
             long attemptStartedAt = SystemClock.elapsedRealtime();
             logTiming("sender_attempt_start", "attempt=" + attempt + " item_count=" + items.size());
             try {
-                sendOnce(host, items, attempt);
+                sendOnce(host, items, attemptIds, attempt);
                 logTiming("sender_transfer_complete", "attempt=" + attempt + " elapsed_ms=" + elapsedMillisSince(transferStartedAt));
                 return null;
             } catch (FatalTransferException error) {
@@ -4655,7 +4655,7 @@ public class AemTransferActivity extends Activity {
         return lastError;
     }
 
-    private void sendOnce(String host, ArrayList<Item> items, int attempt) throws Exception {
+    private void sendOnce(String host, ArrayList<Item> items, ArrayList<String> attemptIds, int attempt) throws Exception {
         final long attemptStartedAt = SystemClock.elapsedRealtime();
         Socket socket = new Socket();
         activeSendSocket = socket;
