@@ -51,7 +51,9 @@ test('the score matches the table and weights partial credit at half', () => {
   assert.equal(score.score, expected);
   // Guard the floor: if a regression drops coverage below this, the audit is out of
   // date and an item that used to work has quietly stopped being covered.
-  assert.ok(score.score >= 0.9, `reliability coverage fell to ${score.score}`);
+  // The floor follows reality: 0.89 is what an honest audit of this code scores after a
+  // field report showed the manual fallback was over-claimed.
+  assert.ok(score.score >= 0.88, `reliability coverage fell to ${score.score}`);
   // Nothing may quietly become "missing" again: a regression must show up as a red test,
   // not as a smaller number in a doc nobody reads.
   assert.equal(score.missing, 0, `missing requirements: ${P.openGaps().filter((r) => r.coverage === 'missing').map((r) => r.id).join(', ')}`);
@@ -61,10 +63,10 @@ test('the open gaps are the ones a user would hit, and none is silently covered'
   const gaps = P.openGaps().map((r) => r.id);
   // The one gap that is still genuinely open on this platform. Everything else the first
   // audit found is now implemented and carries evidence, so it must not be listed here.
-  for (const id of ['five-ghz', 'large-batches']) {
+  for (const id of ['five-ghz', 'large-batches', 'manual-fallback']) {
     assert.ok(gaps.includes(id), `${id} is no longer a gap — update the audit if it was fixed`);
   }
-  for (const id of ['manual-fallback', 'concurrent-senders', 'receiver-retry']) {
+  for (const id of ['concurrent-senders', 'receiver-retry']) {
     assert.ok(!gaps.includes(id), `${id} is fixed but still listed as a gap`);
   }
   // Missing work sorts ahead of partial work.

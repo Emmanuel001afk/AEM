@@ -56,10 +56,10 @@ export const REQUIREMENTS: Requirement[] = [
     id: 'manual-fallback',
     area: 'discovery',
     need: 'When discovery fails, the user can still connect without scanning again',
-    coverage: 'covered',
+    coverage: 'partial',
     behaviour:
-      'A receiving phone shows a connect code (address, port and its live session token) with Copy/Share, and the sender can enter or paste it to dial directly, skipping discovery entirely. There is no camera scanner: the code is copied or typed, which avoids a camera permission for a code that is a few characters long.',
-    evidence: ['receiverCode()', 'promptForCode', 'connectWithCode', 'ManualCode.parse'],
+      'A receiving phone shows a five-character code (its live session token) and a "Reachable at" line; a listed phone whose AEM record never arrived offers "Use code" instead of a disabled Send button, and a typed code replaces the missing token. What a code cannot do is route around Wi-Fi Direct: a phone that has not joined the receiver’s group cannot reach its address at all, so there is still no fallback for two phones whose Wi-Fi Direct never forms a group.',
+    evidence: ['ShortCode.valid', 'connectWithCode', 'codePeer', 'receiverCode()'],
     where: ['native/AemTransferActivity.java'],
   },
   {
