@@ -281,7 +281,12 @@ final class LanTransfer {
         File partial = new File(resumeDirectory, entry.name + ".part");
         File target = uniqueTarget(directory, entry.name);
         FileOutputStream out = new FileOutputStream(partial, entry.offset > 0L);
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException missing) {
+            throw new IOException("SHA-256 is unavailable on this phone.");
+        }
         long written = entry.offset;
         try {
             byte[] buffer = new byte[256 * 1024];
