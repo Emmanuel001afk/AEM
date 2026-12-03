@@ -52,22 +52,31 @@ test('an unusable code says so instead of dialling something', () => {
   assert.equal(M.tokenProblem({version: 1, ...token}), '');
 });
 
-test('5 GHz is requested only where it can actually be requested', () => {
-  assert.deepEqual(M.chooseBand(33, true, true), {frequency: 5180, requested: true, reason: 'requested'});
-  // Below API 29 the framework has no band preference: do not pretend.
-  assert.deepEqual(M.chooseBand(28, true, true), {frequency: 0, requested: false, reason: 'api_too_old'});
-  // A 2.4-only radio cannot be talked into 5 GHz.
-  assert.deepEqual(M.chooseBand(33, true, false), {frequency: 0, requested: false, reason: 'unsupported'});
-  assert.deepEqual(M.chooseBand(33, false, true), {frequency: 0, requested: false, reason: 'unsupported'});
+test('the band is measured, and only a real 5 GHz link may say high speed', () => {
+  assert.deepEqual(M.readBand(5180, 33), {frequency: 5180, band: '5ghz', needsNewerAndroid: false, highSpeed: true});
+  assert.deepEqual(M.readBand(2412, 33), {frequency: 2412, band: '2.4ghz', needsNewerAndroid: false, highSpeed: false});
+  // A missing frequency is "unknown", not a guess in either direction.
+  assert.deepEqual(M.readBand(0, 33), {frequency: 0, band: 'unknown', needsNewerAndroid: false, highSpeed: false});
+  assert.deepEqual(M.readBand(0, 28), {frequency: 0, band: 'unknown', needsNewerAndroid: true, highSpeed: false});
+  // getFrequency() is API 29+, so an unreadable band on an older phone is a platform
+  // limit, never evidence that the link is slow.
+  assert.equal(M.readBand(0, 28).highSpeed, false);
+  // Band edges: 4900–5925 is 5 GHz, just outside is not.
+  assert.equal(M.readBand(4900, 33).band, '5ghz');
+  assert.equal(M.readBand(5925, 33).band, '5ghz');
+  assert.equal(M.readBand(4899, 33).band, '2.4ghz');
+  assert.equal(M.readBand(5926, 33).band, '2.4ghz');
 });
 
 test('the band label promises only what the link delivered', () => {
-  assert.match(M.bandLabel({frequency: 5180, requested: true, reason: 'requested'}, 5180), /5 GHz/);
-  // Asked for 5 GHz, got 2.4: say 2.4, never "high speed".
-  const fellBack = M.bandLabel({frequency: 5180, requested: true, reason: 'requested'}, 2412);
+  assert.match(M.bandLabel(M.readBand(5180, 33)), /5 GHz/);
+  const fellBack = M.bandLabel(M.readBand(2412, 33));
   assert.match(fellBack, /2\.4 GHz/);
   assert.doesNotMatch(fellBack, /high speed/);
-  assert.match(M.bandLabel({frequency: 0, requested: false, reason: 'api_too_old'}, 0), /Android 10\+/);
+  // Nothing was requested, so an unreadable band must not imply a fast one.
+  const unknown = M.bandLabel(M.readBand(0, 28));
+  assert.doesNotMatch(unknown, /high speed|5 GHz/);
+  assert.match(unknown, /Android 10\+/);
 });
 
 test('the desktop copy of the connect rules is byte-identical', () => {

@@ -109,29 +109,51 @@ export function tokenProblem(token: ReceiverToken | null): string {
  * requested; the framework may still choose otherwise, so this is a preference and
  * the caller must not treat 2.4 GHz as an error.
  */
+/** `WifiP2pGroup.getFrequency()` — and therefore any band read-back — needs API 29. */
 export const FIVE_GHZ_MIN_SDK = 29;
 
-export interface BandChoice {
-  /** Frequency to request, or 0 for "let Android decide". */
+/** Start of the 5 GHz band as frequencies are reported, in MHz. */
+export const FIVE_GHZ_MIN_MHZ = 4900;
+export const FIVE_GHZ_MAX_MHZ = 5925;
+
+export type Band = '2.4ghz' | '5ghz' | 'unknown';
+
+export interface BandReading {
+  /** Frequency reported by the group, or 0 when the platform could not say. */
   frequency: number;
-  /** True when 5 GHz was requested. */
-  requested: boolean;
-  /** Why 2.4 GHz or the default was kept, for the log and the UI note. */
-  reason: 'api_too_old' | 'requested' | 'unsupported';
+  band: Band;
+  /** True when the API is too old to read the band at all, as opposed to unreadable now. */
+  needsNewerAndroid: boolean;
+  /** Only true for a 5 GHz link that was actually observed; never for a request. */
+  highSpeed: boolean;
 }
 
-export function chooseBand(sdkInt: number, preferFast: boolean, wifiSupports5GHz: boolean): BandChoice {
-  if (!preferFast) return {frequency: 0, requested: false, reason: 'unsupported'};
-  if (sdkInt < FIVE_GHZ_MIN_SDK) return {frequency: 0, requested: false, reason: 'api_too_old'};
-  if (!wifiSupports5GHz) return {frequency: 0, requested: false, reason: 'unsupported'};
-  return {frequency: 5180, requested: true, reason: 'requested'};
+/**
+ * Read the band from the frequency the group reports.
+ *
+ * This is deliberately a measurement, not a request. Android's public Wi-Fi Direct
+ * API has no way to ask for a band: `WifiP2pConfig.groupOwnerBand` is a hidden field
+ * with no public setter, and `groupOperatingFrequency` is not a field at all (writing
+ * it does not compile). Anything that claimed to "switch to 5 GHz" would be guessing,
+ * so the honest thing is to report the band the framework actually negotiated and
+ * only call it high speed once that is 5 GHz.
+ */
+export function readBand(frequency: number, sdkInt: number): BandReading {
+  const usable = Number.isFinite(frequency) && frequency > 0;
+  const band: Band = !usable ? 'unknown' : frequency >= FIVE_GHZ_MIN_MHZ && frequency <= FIVE_GHZ_MAX_MHZ ? '5ghz' : '2.4ghz';
+  return {
+    frequency: usable ? frequency : 0,
+    band,
+    needsNewerAndroid: !usable && sdkInt < FIVE_GHZ_MIN_SDK,
+    highSpeed: band === '5ghz',
+  };
 }
 
-/** One line that promises only what the band choice actually delivered. */
-export function bandLabel(choice: BandChoice, actualFrequency: number): string {
-  if (actualFrequency >= 4900 && actualFrequency <= 5925) return '5 GHz link · high speed';
-  if (actualFrequency > 0) return '2.4 GHz link';
-  if (choice.requested) return '5 GHz requested';
-  if (choice.reason === 'api_too_old') return 'High speed mode needs Android 10+';
-  return 'Band chosen by Android';
+/** What the screen may say about the link's band. No request is ever reported as a result. */
+export function bandLabel(reading: BandReading): string {
+  if (reading.band === '5ghz') return '5 GHz link · high speed';
+  if (reading.band === '2.4ghz') return '2.4 GHz link';
+  if (reading.needsNewerAndroid) return 'Band visible on Android 10+';
+  return 'Band not reported by the group';
 }
+

@@ -135,11 +135,11 @@ export const REQUIREMENTS: Requirement[] = [
   {
     id: 'five-ghz',
     area: 'throughput',
-    need: 'The link can use the faster 5 GHz band when both phones support it',
+    need: 'The link uses the faster 5 GHz band when both phones support it',
     coverage: 'partial',
     behaviour:
-      'The group is created asking for 5 GHz channel 36 on Android 10+, and the band is read back from the real group so the screen says 2.4 GHz when the framework refused. The request is a preference: Android may still pick 2.4 GHz, and there is no user-facing switch yet.',
-    evidence: ['groupOperatingFrequency', 'readGroupBand'],
+      'AEM cannot ask Android for a band: WifiP2pConfig exposes no public band control (groupOwnerBand is a hidden field, and a groupOperatingFrequency field does not exist), so Xender-style "high speed mode" is not reachable through the public API. What AEM does is measure: the band is read from the real group on API 29+, the screen reports 5 GHz or 2.4 GHz, and it never says "high speed" for a link it has not seen on 5 GHz. Older phones report that the band is only visible on Android 10+.',
+    evidence: ['readGroupBand', 'bandSuffix', 'group_band'],
     where: ['native/AemTransferActivity.java'],
   },
   {

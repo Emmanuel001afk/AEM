@@ -10,10 +10,23 @@ phone in hand say so instead of claiming a win.
 **Score: 0.93 — 12 covered, 2 partial, 0 missing of 14.**
 
 The first pass of this audit scored 0.68 with three missing items. What changed since: the
-manual connect code, multi-sender receive, screen-off receive, receiver recovery and the 5 GHz
-request are implemented rather than merely described. What is still not true: none of it has
-run on two physical phones (see *Caveat*), and the two partial rows are partial because nobody
-has measured them, not because the code is absent.
+manual connect code, multi-sender receive, screen-off receive and receiver recovery are
+implemented rather than merely described. What is still not true: the band is measured, not
+chosen (see below), the large-batch row is unmeasured, and none of it has run on two physical
+phones (see *Caveat*).
+
+## Two claims that did not survive a compiler
+
+The first version of this audit said the group was *requested* on 5180 MHz. The pull request
+that actually compiled the Android sources proved that line could not build: `WifiP2pConfig`
+has no `groupOperatingFrequency` field, and its only band control, `groupOwnerBand`, is a
+hidden field with no public setter. Android's public Wi-Fi Direct API cannot ask for a band at
+all, so "high speed mode" as Xender describes it is not something this app can switch on. The
+claim was removed and the row now describes a **measurement**: read the band from the real
+group, show 5 GHz or 2.4 GHz, and never say "high speed" for a link nobody observed on 5 GHz.
+
+That correction is why this document is generated against a machine-readable ledger: prose that
+flatters the code ages badly, and only a compiler settles it.
 
 | # | Requirement | State | What the code does |
 |---|---|---|---|
@@ -26,16 +39,11 @@ has measured them, not because the code is absent.
 | 7 | A receive survives the screen turning off | covered | The screen is held awake for the duration of an inbound transfer as well as a send, and the receive session itself runs in a data-sync foreground service so the process survives the screen turning off. |
 | 8 | An app download keeps running when AEM is not in front | covered | A data-sync foreground service starts before the first byte, a partial wake lock is held for the download and released on every exit path, and an honest warning is shown if Android refuses the service. |
 | 9 | Progress shows speed and time remaining, not just a bar | covered | A smoothed byte rate is shown for both send and receive; the shared row carries percent, bytes and stage so the notification and the app agree. |
-| 10 | The link can use the faster 5 GHz band when both phones support it | partial | Group requested on 5180 MHz (channel 36) on Android 10+ and the real band read back from the group; a refused request shows 2.4 GHz rather than pretending. No user-facing switch. |
-| 11 | A batch of many files does not crash or stall | partial | 2000-item cap, streamed item by item, per-file row and per-file resume — but no measured 500-file or 10 GB run exists yet, so this stays partial until someone measures it. |
+| 10 | The link uses the faster 5 GHz band when both phones support it | partial | AEM cannot ask Android for a band: WifiP2pConfig exposes no public band control (groupOwnerBand is a hidden field, and a groupOperatingFrequency field does not exist), so Xender-style "high speed mode" is not reachable through the public API. What AEM does is measure: the band is read from the real group on API 29+, the screen reports 5 GHz or 2.4 GHz, and it never says "high speed" for a link it has not seen on 5 GHz. Older phones report that the band is only visible on Android 10+. |
+| 11 | A batch of many files does not crash or stall | partial | Up to 2000 items per transfer with bounded names and sizes, streamed item by item with a per-file row and per-file resume. There is still no published evidence of a 500-small-file or 10 GB run on hardware, so this stays partial until someone measures it. |
 | 12 | More than one phone can send at the same time | covered | Up to four phones may send at once, each with its own slot, row and socket; the accept dialog is serialized so two prompts cannot stack. |
 | 13 | Nothing is received without the receiver accepting it, and the claim is bounded | covered | A session token is required and only advertised while receiving, the receiver accepts per transfer, paths are sanitised, and every file is SHA-256 verified before it is moved into place. |
 | 14 | A failure names the stage and the next action instead of blaming distance | covered | Refused / timeout / link dropped / port busy / storage / declined each get their own sentence and action, and the reason is logged for a bug report. |
-
-Deliberately not copied from Xender: ads and analytics in the transfer surface, and telling the
-user to disable battery optimisation and set the screen timeout to *Never*. AEM holds the wake
-lock itself and runs the transfer in a foreground service instead of asking the user to
-reconfigure their phone.
 
 ## Caveat
 

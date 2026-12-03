@@ -65,6 +65,7 @@ jobs:
       - run: cp native/AemNotificationController.java android/app/src/main/java/com/aem/store/AemNotificationController.java
       - run: cp native/AemNotificationActionReceiver.java android/app/src/main/java/com/aem/store/AemNotificationActionReceiver.java
       - run: cp native/AemTransferControl.java android/app/src/main/java/com/aem/store/AemTransferControl.java
+      - run: cp native/ManualCode.java android/app/src/main/java/com/aem/store/ManualCode.java
       - run: python3 native/patch_android_manifest.py android/app/src/main/AndroidManifest.xml
       - run: npx --yes @capacitor/cli@7.4.4 copy android
 

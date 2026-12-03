@@ -106,11 +106,6 @@ public class AemTransferService extends Service {
         catch (Exception ignored) { }
     }
 
-    @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        foreground = true;
-        return super.onStartCommand(intent, flags, startId);
-    }
-
     @Override public void onCreate() {
         super.onCreate();
         instance = this;
@@ -191,7 +186,9 @@ public class AemTransferService extends Service {
                 .setCategory(Notification.CATEGORY_PROGRESS)
                 .setColor(0xFFF04444);
         if (ticker != null && !ticker.trim().isEmpty() && Build.VERSION.SDK_INT < 26) builder.setTicker(ticker);
-        if (quiet) builder.setSilent(true);
+        // setSilent() only exists on NotificationCompat.Builder; a platform Builder would
+        // need setGroupAlertBehavior. Keep the platform builder and drop the alert instead.
+        if (quiet && Build.VERSION.SDK_INT < 26) builder.setDefaults(0);
         if (Build.VERSION.SDK_INT >= 21) builder.setPriority(Notification.PRIORITY_LOW);
         return builder.build();
     }

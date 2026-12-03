@@ -176,7 +176,6 @@ public class AemTransferActivity extends Activity {
     /** Set when this start went out as the client; the server retries symmetrically. */
     private volatile boolean senderServesLink = false;
     /** "High speed" band preference; on unless the user turns it off. */
-    private boolean preferHighSpeed = true;
     /** The band Android actually gave the group: "5ghz", "2.4ghz", or "" if unknown. */
     private volatile String actualBand = "";
     /** The peer this link attempt targets, kept so a group renegotiation can retry it. */
@@ -2210,8 +2209,7 @@ public class AemTransferActivity extends Activity {
         TextView stateRow = text("", 12f, secondary());
         stateRow.setPadding(0, dp(12), 0, dp(4));
         if (receiving) {
-            String band = "5ghz".equals(actualBand) ? " · 5 GHz" : ("2.4ghz".equals(actualBand) ? " · 2.4 GHz" : "");
-            stateRow.setText("●  Listening as " + deviceName() + band);
+            stateRow.setText("●  Listening as " + deviceName() + bandSuffix());
             stateRow.setTextColor(success());
             card.addView(stateRow);
             if (connected) {
@@ -3453,15 +3451,38 @@ public class AemTransferActivity extends Activity {
         }
     };
 
+    /**
+     * The only thing the screen may say about the band. A measured 5 GHz link is the
+     * one case that gets to say "high speed"; an unreadable band says why instead of
+     * implying either band.
+     */
+    private String bandSuffix() {
+        if ("5ghz".equals(actualBand)) return " · 5 GHz";
+        if ("2.4ghz".equals(actualBand)) return " · 2.4 GHz";
+        if ("needs_android_10".equals(bandNote)) return " · band on Android 10+";
+        return "";
+    }
+
     private void readGroupBand(WifiP2pGroup group) {
         if (group == null) return;
         try {
+            // getFrequency() is API 29+. Older phones cannot read the band at all, which
+            // is a platform limit and not evidence that the link is slow.
             int frequency = Build.VERSION.SDK_INT >= 29 ? group.getFrequency() : 0;
-            if (frequency > 0) {
-                actualBand = frequency >= 4900 && frequency <= 5925 ? "5ghz" : "2.4ghz";
-                logTiming("group_band", "frequency=" + frequency + " band=" + actualBand
-                        + " requested=" + bandNote);
+            if (frequency >= 4900 && frequency <= 5925) {
+                actualBand = "5ghz";
+            } else if (frequency > 0) {
+                actualBand = "2.4ghz";
+            } else {
+                actualBand = "";
+                bandNote = Build.VERSION.SDK_INT >= 29 ? "unreadable" : "needs_android_10";
+                logTiming("group_band", "frequency=0 band=unknown note=" + bandNote);
+                return;
             }
+            bandNote = "measured";
+            logTiming("group_band", "frequency=" + frequency + " band=" + actualBand);
+            // A sender that can see the group can also say whether it is on the fast band.
+            if ("Transfer".equals(section)) render();
         } catch (Throwable ignored) { }
     }
 
@@ -3906,45 +3927,17 @@ public class AemTransferActivity extends Activity {
         }
     }
 
-    /** Set by applyBandPreference so the log and the UI can say what was asked for. */
-    private String bandNote = "auto";
-
     /**
-     * Ask for the 5 GHz band when this Android version and radio can, so a large
-     * transfer uses the fast band like other nearby-transfer apps do. It is a
-     * preference: the framework may still choose 2.4 GHz, so nothing may treat that
-     * as an error and the UI must not claim "high speed" unless the link reports it.
+     * Why the band could not be read, for the log and the screen's note.
+     *
+     * There is deliberately no band *request* here. Android's public Wi-Fi Direct API
+     * cannot ask for a band: `WifiP2pConfig.groupOwnerBand` is a hidden field with no
+     * public setter and `groupOperatingFrequency` is not a field at all (a previous
+     * attempt to set it did not compile). Other apps' "high speed mode" relies on
+     * framework behaviour an ordinary app cannot drive, so AEM measures the band the
+     * group actually negotiated and says nothing it cannot observe.
      */
-    private void applyBandPreference(WifiP2pConfig config) {
-        bandNote = "auto";
-        if (!preferHighSpeed || config == null) return;
-        if (Build.VERSION.SDK_INT < 29) {
-            bandNote = "needs_android_10";
-            return;
-        }
-        if (!radioSupports5GHz()) {
-            bandNote = "unsupported_radio";
-            return;
-        }
-        try {
-            // 5180 MHz is channel 36: a 5 GHz band the group can actually use.
-            config.groupOperatingFrequency = 5180;
-            bandNote = "5ghz_requested";
-        } catch (Throwable error) {
-            bandNote = "unsupported_framework";
-        }
-    }
-
-    /**
-     * Whether to ask for 5 GHz. Android does not let an app read the chip's supported
-     * frequencies reliably, and asking for a channel the radio cannot use makes the
-     * framework fall back to its default band rather than fail the group, so the only
-     * check worth making is the API level. The reported band is read back from the
-     * real group instead of being assumed.
-     */
-    private boolean radioSupports5GHz() {
-        return true;
-    }
+    private String bandNote = "unreadable";
 
     private void requestP2pConnection(final Peer peer, final int busyRetries) {
         if (peer == null || !connectPending || !sessionActive.get()) return;
@@ -3958,7 +3951,6 @@ public class AemTransferActivity extends Activity {
             // outcome instead of failing when this phone ends up as the owner.
             config.groupOwnerIntent = 0;
             senderWantsGroupOwner = false;
-            applyBandPreference(config);
             logTiming("sender_p2p_connect_requested", "peer_compatible=" + peer.compatible
                     + " busy_retry=" + busyRetries + " band=" + bandNote);
             p2p.connect(p2pChannel, config, new WifiP2pManager.ActionListener() {
@@ -4943,7 +4935,7 @@ public class AemTransferActivity extends Activity {
             if (declared != total) total = declared;
             final String summary = count + (count == 1 ? " item" : " items") + " · " + format(total);
 
-            final String signature = signatureOf(headers);
+            final String signature = signatureOfHeaders(headers);
             String completedId = prefs.getString("completed_id", "");
             String completedSignature = prefs.getString("completed_signature", "");
             boolean replay = id.equals(completedId) && signature.equals(completedSignature);
@@ -5295,7 +5287,7 @@ public class AemTransferActivity extends Activity {
         return accepted.get();
     }
 
-    private String signatureOf(ArrayList<Header> headers) {
+    private String signatureOfHeaders(ArrayList<Header> headers) {
         StringBuilder builder = new StringBuilder();
         for (int index = 0; index < headers.size(); index++) {
             builder.append(headers.get(index).path).append('\u0000').append(headers.get(index).size).append('\n');

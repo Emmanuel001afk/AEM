@@ -11,7 +11,8 @@ device:
 2. a call to a class/method/constant that one of *our* classes does not declare,
    e.g. `AemActivityStore.EVENT_DECLINED` when the store calls it something else.
 
-It only knows about our own classes; Android framework APIs are trusted to exist.
+It also checks a short list of framework API shapes that javac rejects outright
+(see MISSING_FRAMEWORK_FIELDS); every entry is there because it broke a build.
 Run: python3 scripts/check-native-java.py
 """
 
@@ -202,6 +203,77 @@ def check(path: pathlib.Path, types: dict[str, Type]) -> list[str]:
     return problems
 
 
+# ---------------------------------------------------------------------------
+# Android API shapes that javac rejects, checked mechanically because this sandbox
+# has no javac and the Android job only runs on a pull request. Each entry exists
+# because it actually broke a build or is one keystroke from doing so.
+# ---------------------------------------------------------------------------
+
+# Methods that do not exist on the class they are called on.
+MISSING_FRAMEWORK_METHODS = {
+    # (owner type as written, method): why
+    ("Notification.Builder", "setSilent"): "setSilent() is NotificationCompat.Builder only",
+}
+# Fields that are not public API on the class they are written on.
+MISSING_FRAMEWORK_FIELDS = {
+    ("WifiP2pConfig", "groupOperatingFrequency"): (
+        "WifiP2pConfig has no groupOperatingFrequency field (band is not settable; "
+        "groupOwnerBand is hidden), so a band request cannot be written at all"
+    ),
+    ("WifiP2pConfig", "groupOwnerBand"): "groupOwnerBand is a hidden field with no public setter",
+}
+# Overload pairs where two-argument calls with a null literal are ambiguous.
+AMBIGUOUS_NULL_SECOND_ARG = {
+    "reject": (
+        "call.reject(String, String) and reject(String, Exception) both match a null literal, "
+        "so use the one-argument form"
+    ),
+}
+
+
+def api_shape_problems(path: pathlib.Path, tree) -> list[str]:
+    problems: list[str] = []
+    text = path.read_text(encoding="utf-8")
+
+    for _, node in tree.filter(javalang.tree.MethodInvocation):
+        owner = (node.qualifier or "").split(".")[-1]
+        for (wanted_owner, method), why in MISSING_FRAMEWORK_METHODS.items():
+            if node.member == method and owner == wanted_owner.split(".")[-1]:
+                problems.append(f"{path.name}:{node.position.line}: {owner}.{method} — {why}")
+        rule = AMBIGUOUS_NULL_SECOND_ARG.get(node.member)
+        if rule and len(node.arguments) == 2 and getattr(node.arguments[1], "value", "x") == "null":
+            problems.append(f"{path.name}:{node.position.line}: {node.member}(..., null) is ambiguous — {rule}")
+
+    for _, node in tree.filter(javalang.tree.Assignment):
+        target = node.expressionl
+        if not isinstance(target, javalang.tree.MemberReference) or not target.qualifier:
+            continue
+        for (wanted_owner, field), why in MISSING_FRAMEWORK_FIELDS.items():
+            if target.member == field:
+                problems.append(
+                    f"{path.name}:{getattr(node, 'position', None) and node.position.line or 0}: "
+                    f".{target.qualifier}.{field} — {why}"
+                )
+
+    # One method declared twice in the same *class* is a compile error, and it is the
+    # kind of duplicate an edit leaves behind without any test noticing. Scoped per
+    # class on purpose: one file can legally hold several classes (one per View,
+    # listener or comparator), and two of those may each declare onClick().
+    for _, declaration in tree.filter(javalang.tree.ClassDeclaration):
+        methods: dict[tuple[str, int], int] = {}
+        for member in declaration.body or []:
+            if isinstance(member, javalang.tree.MethodDeclaration):
+                key = (member.name, len(member.parameters or []))
+                methods[key] = methods.get(key, 0) + 1
+        for (name, arity), count in methods.items():
+            if count > 1:
+                problems.append(
+                    f"{path.name}: {declaration.name}.{name}/{arity} is declared {count} times"
+                )
+    return problems
+
+
+
 def main() -> int:
     sources = sorted(NATIVE.glob("*.java"))
     if not sources:
@@ -220,6 +292,11 @@ def main() -> int:
     problems: list[str] = []
     for path in sources:
         problems.extend(check(path, types))
+        try:
+            tree = javalang.parse.parse(path.read_text(encoding="utf-8"))
+            problems.extend(api_shape_problems(path, tree))
+        except Exception:  # noqa: BLE001 - a parse failure is reported by check()
+            pass
 
     # Nested types are referenced as AemActivityStore.Row; also register the short
     # alias "Row" via the qualified name only, so no alias is silently accepted.

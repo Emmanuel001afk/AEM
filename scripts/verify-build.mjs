@@ -102,8 +102,11 @@ check("Android notifications and background downloads are wired", () => {
     if (!manifest.includes(guard)) throw new Error(`the manifest patch lost ${guard}`);
 
   const workflow = fs.readFileSync(".github/workflows/aem-android-final.yml", "utf8");
-  for (const name of ["AemActivityStore.java", "AemNotificationController.java", "AemNotificationActionReceiver.java", "AemTransferControl.java"])
-    if (!workflow.includes(`cp native/${name}`)) throw new Error(`the Android build does not copy ${name}`);
+  // Every .java under native/ has to reach the Capacitor project, or the Android build fails
+  // with "cannot find symbol" long after local checks were green (that is exactly what
+  // happened to ManualCode.java). Derive the list instead of trusting a hand-written one.
+  for (const file of fs.readdirSync("native").filter((name) => name.endsWith(".java")))
+    if (!workflow.includes(`cp native/${file}`)) throw new Error(`the Android build does not copy ${file}`);
   if (!workflow.includes("scripts/test-native-java.sh")) throw new Error("the Android build must run the native store tests");
 
   const panel = fs.readFileSync("src/components/ActivityPanel.tsx", "utf8");

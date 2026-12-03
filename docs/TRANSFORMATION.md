@@ -9,10 +9,13 @@ honest number at the time, and the gaps were real, not documentation gaps. They 
   65535, a bad version, an empty token, `0.0.0.0` and `255.255.255.255`, and tolerates scanner prefixes from a copied
   share sheet. `native/ManualCode.java` mirrors the same rules for the Android side; `tests/manual-connect.test.mjs`
   pins both. There is deliberately **no camera scanner** — the code is short and typing it avoids a camera permission.
-- **5 GHz high-speed mode** — the group is requested on 5180 MHz (`groupOperatingFrequency`) on API 29+, older phones
-  report `needs_android_10`, and the *real* band is read back from `WifiP2pGroup.getFrequency()` so the UI says 2.4 GHz
-  when the framework refused. No label ever says "high speed" unless the group reports 4900–5925 MHz. There is no
-  user-facing switch yet, which is why this row is **partial**, not covered.
+- **5 GHz band** — reported, not requested. The first version of this work set `WifiP2pConfig.groupOperatingFrequency`
+  to 5180 MHz; the pull request's Android build proved that field does not exist, and AOSP confirms `groupOwnerBand` is
+  hidden with no public setter, so a band *cannot* be requested through the public Wi-Fi Direct API. The claim was
+  removed rather than softened. What remains is `readGroupBand()` + `bandSuffix()`: read `WifiP2pGroup.getFrequency()`
+  on API 29+, show "5 GHz" / "2.4 GHz" for what was actually negotiated, never say "high speed" for a link nobody saw
+  on 5 GHz, and say "band on Android 10+" when the platform cannot report it. That is why this row stays **partial**:
+  matching Xender's high-speed mode needs a capability the public API does not expose to an ordinary app.
 - **Concurrent senders** — `MAX_INBOUND_SENDERS = 4`, each sender gets its own slot, row and socket; the accept dialog
   is serialized so two prompts cannot stack, but the transfer sessions do overlap. The old single `incomingBusy` flag
   that made a second phone get "another transfer is already in progress" is gone.
@@ -29,9 +32,18 @@ below 0.90, refuses any row regressing to *missing*, and now also checks that th
 `docs/transfer-reliability.md` match `REQUIREMENTS` — the document cannot drift away from the code that justifies it.
 
 **Verification.** `typecheck`, `typecheck:electron`, `verify`, `test:unit` **158 tests**, `check-native-java.py`
-(13 sources / 45 types / 433 methods, every cross-file call resolves) pass. **Not** verified on hardware: the band a
+(13 sources / 45 types / 432 methods, every cross-file call resolves) pass. **Not** verified on hardware: the band a
 real pair actually negotiates, four senders at once, and a receive with the screen off are exactly the three things a
 device run should attack first.
+
+**What the compiler caught.** None of the above had ever been through `javac`, because the Android job only runs on a
+pull request. Opening one produced eight real errors, five of them pre-existing on `main`: `ManualCode.java` was never
+copied into the Capacitor project; `AemTransferActivity` and `AemInstallerPlugin` called `reject(String, null)` where
+`reject(String, String)` and `reject(String, Exception)` are both applicable; `AemTransferService` declared
+`onStartCommand` twice; `handleIncoming` shadowed `id`; a value used inside a `Runnable` had its declaration outside
+that scope; `Notification.Builder.setSilent` is a `NotificationCompat` method; and the band field above did not exist.
+All are fixed, and `scripts/check-native-java.py` now also rejects the two shapes that are cheap to detect without a
+compiler (ambiguous `null` overloads, non-existent framework fields, methods declared twice in one class).
 
 ---
 

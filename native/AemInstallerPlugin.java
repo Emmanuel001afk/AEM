@@ -208,7 +208,7 @@ public class AemInstallerPlugin extends Plugin {
         if (id == null || id.isEmpty()) id = call.getString("downloadId", "");
         if (id == null || id.isEmpty()) { call.reject("Activity ID is required"); return; }
         AemActivityStore.Row row = store().get(id);
-        if (row != null && row.isOpen()) { call.reject("Finish or cancel this download before removing it", null); return; }
+        if (row != null && row.isOpen()) { call.reject("Finish or cancel this download before removing it"); return; }
         store().remove(id);
         AemNotificationController.cancelNotification(getContext(), id);
         AemNotificationController.publishAll(getContext(), store());
@@ -554,7 +554,7 @@ public class AemInstallerPlugin extends Plugin {
         String id = call.getString("downloadId", "");
         if (id.isEmpty()) { call.reject("Download ID is required"); return; }
         AemActivityStore.Row row = store().get(id);
-        if (row != null && row.isTerminal()) { call.reject("That download already " + row.state, null); return; }
+        if (row != null && row.isTerminal()) { call.reject("That download already " + row.state); return; }
         pauseDownloadById(id);
         JSObject out = new JSObject(); out.put("paused", true); call.resolve(out);
     }
@@ -574,7 +574,7 @@ public class AemInstallerPlugin extends Plugin {
         String id = call.getString("downloadId", "");
         if (id.isEmpty()) { call.reject("Download ID is required"); return; }
         AemActivityStore.Row row = store().get(id);
-        if (row != null && row.isTerminal()) { call.reject("That download already " + row.state + "; start it again instead", null); return; }
+        if (row != null && row.isTerminal()) { call.reject("That download already " + row.state + "; start it again instead"); return; }
         DownloadSpec spec = downloadSpecs.get(id);
         if (spec == null) { call.reject("No resumable download session found"); return; }
         resumeDownloadById(id);
