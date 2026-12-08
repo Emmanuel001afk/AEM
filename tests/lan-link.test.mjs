@@ -89,3 +89,27 @@ test('a LAN join code is only produced for a reachable address', () => {
   assert.equal(G.LAN_PORT, 38178);
   assert.equal(G.LAN_SERVICE_TYPE, '_aemlan._tcp');
 });
+
+// The LAN receiver used to hash only the bytes that arrived in a given attempt, and
+// the sender hashed only the tail it sent, so the digest described `bytes[offset:]`
+// rather than the file: a truncated or corrupted `.part` still "verified". These
+// rules are the pure half of the fix — the Java half is pinned by
+// scripts/verify-build.mjs and scripts/check-native-java.py.
+test('the LAN protocol moved to 2 because the wire format changed', () => {
+  assert.equal(G.LAN_PROTOCOL, 2, 'whole-file verification + relative paths need a new protocol number');
+});
+
+test('a received relative path keeps its folders but cannot escape the transfer folder', () => {
+  // A folder send must keep its structure, or two `photo.jpg` files collide.
+  assert.equal(G.safeRelativePath('sub/dir/file.txt'), 'sub/dir/file.txt');
+  assert.equal(G.safeRelativePath('a\\b\\c.txt'), 'a/b/c.txt');
+  // Traversal, absolute paths and empty segments can never reach the parent directory.
+  assert.equal(G.safeRelativePath('../../etc/passwd'), 'etc/passwd');
+  assert.equal(G.safeRelativePath('/abs//x/../y.txt'), 'abs/x/y.txt');
+  for (const hostile of ['..', '../..', '/', '', '   ', null, undefined]) {
+    assert.equal(G.safeRelativePath(hostile), '', `"${hostile}" must be refused, not guessed`);
+  }
+  // Windows-reserved characters are neutralised rather than written to disk.
+  assert.equal(G.safeRelativePath('bad:name?.txt'), 'bad_name_.txt');
+  assert.ok(G.safeRelativePath('x'.repeat(400)).length <= 120);
+});

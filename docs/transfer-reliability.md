@@ -7,20 +7,26 @@ Read it as a ledger, not a brochure. Every `covered` row names real symbols in `
 `tests/transfer-parity.test.mjs` fails the build if one of them disappears. Rows that need a
 phone in hand say so instead of claiming a win.
 
-**Score: 0.93 — 12 covered, 2 partial, 0 missing of 14.**
-
-The first pass of this audit scored 0.68 with three missing items. What changed since: the
-manual connect code, multi-sender receive, screen-off receive and receiver recovery are
-implemented rather than merely described. What is still not true: the band is measured, not
-chosen (see below), the large-batch row is unmeasured, and none of it has run on two physical
-phones (see *Caveat*).
-
 **Score: 0.89 — 11 covered, 3 partial, 0 missing of 14.**
 
-The score went *down* from 0.93 because a field report from real hardware was believed over a
-passing test: the manual/QR fallback was counted as covered while the phone in the person's hand
-could not connect with it. The row is partial now, and the audit says what the feature can and
-cannot do.
+This headline used to read 0.93 / 12 covered, which never matched the table below it: the table
+has always computed 0.89 with three partial rows. The discrepancy is now resolved downward rather
+than upward, because the missing credit was earned by reading code, not by running it.
+
+The first pass scored 0.68 with three missing items. What changed since: the manual connect code,
+multi-sender receive, screen-off receive and receiver recovery are implemented rather than merely
+described. The score then went *down* from a claimed 0.93 because a field report from real hardware
+was believed over a passing test: the manual/QR fallback was counted as covered while the phone in
+the person's hand could not connect with it. That row is partial now, and the audit says what the
+feature can and cannot do.
+
+**Scope caveat for rows 12, 7, 9 and 4.** Those four — concurrent senders, screen-off receive,
+speed/ETA, and resume-after-drop — are verified against the Wi-Fi Direct path (protocol 6,
+`AemTransferActivity`), which is where their symbols live. The shared-Wi-Fi LAN path
+(`LanTransfer`, port 38178) was, until this pass, missing the inbound slot, the keep-screen-on
+flag, the foreground service and the final acknowledgement that make them true; that gap is now
+closed and the LAN path carries the same guards, but no row here should be read as "true on every
+channel" until someone runs the LAN path on two phones.
 
 ## Field report: "the transfer which is meant to transfer does not transfer"
 

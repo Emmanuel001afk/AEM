@@ -37,6 +37,8 @@ import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest;
 import android.net.wifi.p2p.WifiP2pGroup;
 import android.net.wifi.p2p.WifiP2pInfo;
 import android.net.wifi.p2p.WifiP2pManager;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -204,6 +206,35 @@ public class AemTransferActivity extends Activity {
     private volatile LanTransfer.Server lanServer = null;
     private volatile String lanAddress = "";
     private volatile boolean lanReceiving = false;
+    /**
+     * How long the code on screen stays a key. The Wi-Fi Direct code is protected by the
+     * group; a LAN code faces every phone on the network, and five characters is only 33
+     * million possibilities — small enough to walk with a script. Re-issuing it after five
+     * minutes bounds the window without asking the person to do anything.
+     */
+    private static final long LAN_CODE_LIFETIME_MS = 5L * 60L * 1000L;
+    private volatile long localCodeIssuedAt = 0L;
+    /** Wrong guesses since the last good handshake, and how many one sender may make. */
+    private static final int LAN_CODE_ATTEMPTS = 5;
+    private volatile int lanCodeFailures = 0;
+    /**
+     * DNS-SD plumbing. `_aemlan._tcp` has been a constant since the LAN path was written,
+     * but nothing registered or resolved it, so "On this Wi-Fi" made people read an IP
+     * address off the other phone. The receiver now advertises itself and the sender
+     * lists what it finds; the five-character code stays the thing that proves intent.
+     */
+    private NsdManager nsdManager = null;
+    private NsdManager.RegistrationListener lanRegistration = null;
+    private NsdManager.DiscoveryListener lanDiscovery = null;
+    /** Phones found on this Wi-Fi while discovery runs. Guarded by itself. */
+    private final java.util.LinkedHashMap<String, String> lanPeers = new java.util.LinkedHashMap<>();
+    private volatile boolean lanDiscovering = false;
+    /**
+     * `NsdManager` allows one resolve at a time and throws for a second, so finds are
+     * queued and resolved one after another rather than fired from the callback thread.
+     */
+    private final java.util.ArrayDeque<NsdServiceInfo> lanResolveQueue = new java.util.ArrayDeque<>();
+    private volatile boolean lanResolving = false;
     private final ArrayList<Socket> lanSockets = new ArrayList<>();
     private Runnable lanPoll = null;
 
@@ -646,6 +677,7 @@ public class AemTransferActivity extends Activity {
         connectPending = false;
         closeServer();
         closeLanServer();
+        stopLanDiscovery();
         cancelDiscoveryLoop();
         localToken = null;
         remoteToken = null;
@@ -4066,6 +4098,22 @@ public class AemTransferActivity extends Activity {
         return ShortCode.format(localToken);
     }
 
+    /**
+     * Replace an expired or spent code. Mirrors `refreshCode` in `src/domain/transferLink.ts`:
+     * a code shown for too long, or guessed too often, stops being a key, and a new one is
+     * issued in its place without touching the listener.
+     */
+    private void refreshLanCode() {
+        if (!lanReceiving) return;
+        localToken = ShortCode.generate();
+        localCodeIssuedAt = System.currentTimeMillis();
+        lanCodeFailures = 0;
+        // Re-advertise: the service name carries the code, and a stale name would send the
+        // other phone straight back into the expiry check.
+        registerLanService();
+        render();
+    }
+
     /** This phone's own address on the Wi-Fi Direct interface, when Android has one. */
     private String localWifiAddress() {
         try {
@@ -4322,7 +4370,12 @@ public class AemTransferActivity extends Activity {
             logTiming("lan_receive_no_address", "reason=" + (lanAddress.isEmpty() ? "empty" : "unusable"));
             return;
         }
-        if (localToken == null || localToken.isEmpty()) localToken = ShortCode.generate();
+        // A fresh code every time the receiver arms. The doc on ShortCode.generate says exactly
+        // this: reusing the token across a stop/start would hand back a code from a previous
+        // session, and its age would either be meaningless or already past the lifetime.
+        localToken = ShortCode.generate();
+        localCodeIssuedAt = System.currentTimeMillis();
+        lanCodeFailures = 0;
         closeLanServer();
         try {
             lanServer = new LanTransfer.Server();
@@ -4336,6 +4389,7 @@ public class AemTransferActivity extends Activity {
         receiveArmed = true;
         senderRole = false;
         AemTransferService.start(this, "Ready to receive", "On this Wi-Fi as " + lanAddress);
+        registerLanService();
         logTiming("lan_server_listening", "port=" + LanTransfer.PORT + " address_present=true");
         showBanner("Ready on this Wi-Fi", "The other phone opens AEM → Send → On this Wi-Fi and picks " + deviceName() + ".", TONE_SUCCESS, 7000);
         transferIo.execute(new Runnable() {
@@ -4362,10 +4416,201 @@ public class AemTransferActivity extends Activity {
         render();
     }
 
+    // ------------------------------------------------------------------ LAN discovery
+
+    /**
+     * Advertise this receiver as `_aemlan._tcp` so the other phone can list it instead of
+     * asking someone to read an IP address off a screen. Discovery is best-effort: some
+     * networks are client-isolated and block multicast, and the manual card stays exactly
+     * as it was for those.
+     */
+    private void registerLanService() {
+        unregisterLanService();
+        String token = localToken;
+        // Advertising without a code would publish "AEM <name> null" and `setAttribute`
+        // rejects a null value outright. A receiver with no code is not discoverable; that
+        // is the honest state, and the manual card covers it.
+        if (token == null || token.isEmpty()) return;
+        try {
+            if (nsdManager == null) nsdManager = (NsdManager) getSystemService(Context.NSD_SERVICE);
+            if (nsdManager == null) return;
+            NsdServiceInfo info = new NsdServiceInfo();
+            // The service name embeds the five-character code so the sender's list can show
+            // "Pixel - code K7 M2 Q" without a second round trip. It is not a secret: the
+            // handshake still has to carry the code, and it only proves intent. DNS-SD caps
+            // a service name at 63 bytes, so the device name is trimmed rather than trusted.
+            String label = deviceName() == null ? "AEM" : deviceName().trim();
+            if (label.length() > 40) label = label.substring(0, 40);
+            info.setServiceName("AEM " + label + " " + token);
+            info.setServiceType(LanTransfer.SERVICE_TYPE);
+            info.setPort(LanTransfer.PORT);
+            info.setAttribute("code", token);
+            info.setAttribute("name", label);
+            lanRegistration = new NsdManager.RegistrationListener() {
+                @Override public void onServiceRegistered(NsdServiceInfo registered) {
+                    logTiming("lan_service_registered", "port=" + LanTransfer.PORT);
+                }
+                @Override public void onRegistrationFailed(NsdServiceInfo failed, int errorCode) {
+                    // Not fatal: the address + code card is the fallback.
+                    logTiming("lan_service_register_failed", "error=" + errorCode);
+                }
+                @Override public void onServiceUnregistered(NsdServiceInfo unregistered) { }
+                @Override public void onUnregistrationFailed(NsdServiceInfo failed, int errorCode) { }
+            };
+            nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, lanRegistration);
+        } catch (Exception error) {
+            logTiming("lan_service_register_failed", "exception=" + error.getClass().getSimpleName());
+        }
+    }
+
+    private void unregisterLanService() {
+        NsdManager.RegistrationListener current = lanRegistration;
+        lanRegistration = null;
+        if (current == null || nsdManager == null) return;
+        try { nsdManager.unregisterService(current); } catch (Exception ignored) { }
+    }
+
+    /** Look for receivers on this Wi-Fi. Results land in `lanPeers` and re-render the card. */
+    private void startLanDiscovery() {
+        if (lanDiscovering) return;
+        try {
+            if (nsdManager == null) nsdManager = (NsdManager) getSystemService(Context.NSD_SERVICE);
+            if (nsdManager == null) {
+                showBanner("Cannot look for phones", "This phone has no service-discovery support, so type the address instead.", TONE_WARNING, 7000);
+                return;
+            }
+            synchronized (lanPeers) { lanPeers.clear(); }
+            synchronized (lanResolveQueue) { lanResolveQueue.clear(); }
+            // Some ROMs never deliver an earlier resolve callback, which would leave the
+            // in-flight flag set and make a new scan look busy forever.
+            lanResolving = false;
+            lanDiscovering = true;
+            lanDiscovery = new NsdManager.DiscoveryListener() {
+                @Override public void onDiscoveryStarted(String serviceType) {
+                    logTiming("lan_discovery_started", "type=" + serviceType);
+                }
+                @Override public void onServiceFound(NsdServiceInfo found) { queueLanResolve(found); }
+                @Override public void onServiceLost(NsdServiceInfo lost) {
+                    if (lost == null || lost.getServiceName() == null) return;
+                    boolean changed;
+                    synchronized (lanPeers) { changed = lanPeers.remove(lost.getServiceName()) != null; }
+                    if (changed) refreshLanDiscoveryUi();
+                }
+                @Override public void onDiscoveryStopped(String serviceType) { lanDiscovering = false; }
+                @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+                    lanDiscovering = false;
+                    logTiming("lan_discovery_failed", "stage=start;error=" + errorCode);
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            showBanner("Cannot look for phones", "This network blocks phone-to-phone discovery. Type the receiving phone's address instead.", TONE_WARNING, 8000);
+                        }
+                    });
+                }
+                @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+                    lanDiscovering = false;
+                }
+            };
+            nsdManager.discoverServices(LanTransfer.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, lanDiscovery);
+        } catch (Exception error) {
+            lanDiscovering = false;
+            logTiming("lan_discovery_failed", "stage=start;exception=" + error.getClass().getSimpleName());
+        }
+    }
+
+    /** Queue a find and resolve the next one; `NsdManager` rejects concurrent resolves. */
+    private void queueLanResolve(NsdServiceInfo found) {
+        if (found == null || !lanDiscovering) return;
+        synchronized (lanResolveQueue) { lanResolveQueue.add(found); }
+        resolveNextLanService();
+    }
+
+    private void resolveNextLanService() {
+        NsdServiceInfo next;
+        synchronized (lanResolveQueue) {
+            if (lanResolving) return;
+            next = lanResolveQueue.poll();
+            if (next == null) return;
+            lanResolving = true;
+        }
+        resolveLanService(next);
+    }
+
+    /** A resolved service carries the address; the name alone is not dialable. */
+    private void resolveLanService(final NsdServiceInfo found) {
+        if (found == null || nsdManager == null) { lanResolving = false; return; }
+        try {
+            nsdManager.resolveService(found, new NsdManager.ResolveListener() {
+                @Override public void onResolveFailed(NsdServiceInfo failed, int errorCode) {
+                    // Common on isolated networks; the manual card still works.
+                    logTiming("lan_resolve_failed", "error=" + errorCode);
+                    lanResolving = false;
+                    resolveNextLanService();
+                }
+                @Override public void onServiceResolved(NsdServiceInfo resolved) {
+                    if (resolved == null) {
+                        // Release the in-flight flag: otherwise one empty callback wedges
+                        // discovery for the life of the screen.
+                        lanResolving = false;
+                        resolveNextLanService();
+                        return;
+                    }
+                    java.net.InetAddress address = resolved.getHost();
+                    String host = address == null ? "" : address.getHostAddress();
+                    // The LAN path only ever dials private addresses (LanTransfer.addressProblem),
+                    // and a resolved address must pass the same rule before it is shown.
+                    if (LanTransfer.addressProblem(host).length() > 0) {
+                        logTiming("lan_resolve_rejected", "reason=not_private");
+                        lanResolving = false;
+                        resolveNextLanService();
+                        return;
+                    }
+                    synchronized (lanPeers) { lanPeers.put(resolved.getServiceName(), host); }
+                    lanResolving = false;
+                    refreshLanDiscoveryUi();
+                    resolveNextLanService();
+                }
+            });
+        } catch (Exception error) {
+            lanResolving = false;
+            logTiming("lan_resolve_failed", "exception=" + error.getClass().getSimpleName());
+        }
+    }
+
+    private void stopLanDiscovery() {
+        NsdManager.DiscoveryListener current = lanDiscovery;
+        lanDiscovery = null;
+        lanDiscovering = false;
+        synchronized (lanResolveQueue) { lanResolveQueue.clear(); }
+        lanResolving = false;
+        if (current == null || nsdManager == null) return;
+        try { nsdManager.stopServiceDiscovery(current); } catch (Exception ignored) { }
+    }
+
+    private void refreshLanDiscoveryUi() {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (!isFinishing()) render();
+            }
+        });
+    }
+
+    /** The code shown inside a discovered service name, so a tap can prefill it. */
+    private static String codeInServiceName(String serviceName) {
+        if (serviceName == null) return "";
+        String[] words = serviceName.trim().split("\\s+");
+        for (int index = words.length - 1; index >= 0; index--) {
+            if (ShortCode.valid(words[index])) return ShortCode.normalise(words[index]);
+        }
+        return "";
+    }
+
     private void closeLanServer() {
         LanTransfer.Server current = lanServer;
         lanServer = null;
         lanReceiving = false;
+        localCodeIssuedAt = 0L;
+        lanCodeFailures = 0;
+        unregisterLanService();
         if (current != null) current.close();
         ArrayList<Socket> sockets;
         synchronized (lanSockets) { sockets = new ArrayList<>(lanSockets); }
@@ -4380,7 +4625,16 @@ public class AemTransferActivity extends Activity {
      */
     private void handleLanIncoming(final LanTransfer.Incoming incoming) {
         String stage = "handshake";
+        boolean locked = false;
         try {
+            // The LAN receiver used to accept an unlimited number of senders while the
+            // Wi-Fi Direct receiver capped them at MAX_INBOUND_SENDERS. Both serve the same
+            // person, so both share the same count now; a socket that cannot get a slot is
+            // refused instead of silently starving the worker pool the sender also needs.
+            if (!acquireInboundSlot()) {
+                throw new IOException("Too many phones are already sending (" + MAX_INBOUND_SENDERS + "). Wait for one to finish.");
+            }
+            locked = true;
             DataInputStream in = new DataInputStream(new BufferedInputStream(incoming.socket.getInputStream(), 256 * 1024));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(incoming.socket.getOutputStream(), 128 * 1024));
             int protocol = in.readInt();
@@ -4400,15 +4654,25 @@ public class AemTransferActivity extends Activity {
             String peerToken = in.readUTF();
             if (!receiveArmed || !lanReceiving || localToken == null) throw new IOException("This phone is not receiving.");
             if (!LanTransfer.codeMatches(localToken, offeredCode)) {
-                logTiming("lan_code_mismatch", "stage=handshake");
+                // A wrong code is not free: count it, and after enough of them the code on
+                // screen is spent even though five characters on their own are cheap to guess.
+                lanCodeFailures = LanTransfer.noteCodeFailure(lanCodeFailures);
+                final boolean spent = lanCodeFailures >= LAN_CODE_ATTEMPTS;
+                logTiming("lan_code_mismatch", "stage=handshake;failures=" + lanCodeFailures);
                 try { out.writeInt(0); out.flush(); } catch (Exception ignored) { }
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
-                        showBanner("Wrong code", "The code sent by the other phone does not match the one shown here. Copy a fresh five-character code.", TONE_WARNING, 8000);
+                        if (spent) {
+                            refreshLanCode();
+                            showBanner("Wrong code", "Too many wrong codes, so this phone is showing a new one. Read it out again.", TONE_WARNING, 8000);
+                        } else {
+                            showBanner("Wrong code", "The code sent by the other phone does not match the one shown here. Copy a fresh five-character code.", TONE_WARNING, 8000);
+                        }
                     }
                 });
                 return;
             }
+            lanCodeFailures = 0;
             stage = "manifest";
             long[] total = new long[1];
             List<LanTransfer.Entry> entries = LanTransfer.readManifest(in, total);
@@ -4419,6 +4683,16 @@ public class AemTransferActivity extends Activity {
                 }
             });
             stage = "consent";
+            // A LAN receive is the same risk to the process as a Wi-Fi Direct one, so it
+            // gets the same protection: the screen stays awake and the session runs in the
+            // data-sync foreground service while bytes are moving.
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    AemTransferService.start(AemTransferActivity.this, "Receiving files",
+                            "On this Wi-Fi from " + label);
+                }
+            });
             boolean accepted = confirmIncoming(label, entries.size(), total[0], incoming.host, transferId);
             if (!accepted) {
                 try { out.writeInt(0); out.flush(); } catch (Exception ignored) { }
@@ -4432,8 +4706,32 @@ public class AemTransferActivity extends Activity {
             if (!resume.exists() && !resume.mkdirs()) throw new IOException("Could not prepare the resume folder.");
             for (int index = 0; index < entries.size(); index++) {
                 LanTransfer.Entry entry = entries.get(index);
-                File partial = new File(resume, entry.name + ".part");
-                entry.offset = partial.exists() ? Math.min(partial.length(), entry.size) : 0L;
+                // The resume file is keyed on the whole relative path (LanTransfer.partialName),
+                // not just the file name: two folders in one selection can both hold `photo.jpg`.
+                File partial = new File(resume, LanTransfer.partialName(entry));
+                // A file finished in an earlier attempt leaves a `.done` marker holding its
+                // length, and that marker — not "offset equals size" — is what says there is
+                // nothing left to send. The offset comparison also matched zero-byte files,
+                // which were then announced, counted in the success banner, and never written.
+                File done = new File(resume, partial.getName() + ".done");
+                long marked = readDoneSize(done);
+                if (marked == entry.size) {
+                    // "Already delivered": size + 1 is a sentinel the sender skips. It has to be
+                    // a sentinel rather than `size`, because a zero-byte file is also size 0 and
+                    // the sender could not otherwise tell "you have it" from "send me this".
+                    entry.offset = entry.size + 1L;
+                } else if (marked < 0L) {
+                    // No marker at all: an interrupted transfer, which is exactly what resume is
+                    // for. Keep the partial and report what it holds.
+                    entry.offset = partial.exists() ? Math.min(partial.length(), entry.size) : 0L;
+                } else {
+                    // A marker that names a different length belongs to different content that
+                    // merely shared this path. The `.part` beside it is that old content, and
+                    // resuming the new file from it would fail its checksum forever.
+                    done.delete();
+                    partial.delete();
+                    entry.offset = 0L;
+                }
                 out.writeLong(entry.offset);
             }
             out.flush();
@@ -4441,7 +4739,7 @@ public class AemTransferActivity extends Activity {
             long done = 0L;
             for (int index = 0; index < entries.size(); index++) {
                 LanTransfer.Entry entry = entries.get(index);
-                if (entry.offset >= entry.size) continue;
+                if (entry.offset > entry.size) continue; // already delivered
                 final int itemIndex = index;
                 File saved = LanTransfer.receiveFile(in, directory, resume, entry, null);
                 done += entry.size;
@@ -4452,9 +4750,14 @@ public class AemTransferActivity extends Activity {
                         showTransferBanner("Receiving from " + label, savedName + " · " + percent + "%", (int) percent, percent < 100L);
                     }
                 });
-                recordHistory("RECEIVED", saved.getAbsolutePath(), saved.length(), "Saved to Downloads/AEM Transfer");
+                recordHistory("RECEIVED", saved.getName(), saved.length(), "Saved to Downloads/AEM Transfer");
                 logTiming("lan_item_saved", "index=" + itemIndex + " bytes=" + saved.length());
             }
+            // Tell the sender the whole batch verified and was renamed. Without this the
+            // sender reported success as soon as it had written its last byte, before the
+            // receiver had checked or saved anything.
+            out.writeInt(1);
+            out.flush();
             logTiming("lan_transfer_complete", "items=" + entries.size() + " total_bytes=" + total[0]);
             runOnUiThread(new Runnable() {
                 @Override public void run() {
@@ -4472,6 +4775,14 @@ public class AemTransferActivity extends Activity {
                     showBanner("Local Wi-Fi transfer interrupted", message, TONE_DANGER, 9000);
                     if (lanReceiving) AemTransferService.update("Ready to receive", "On this Wi-Fi as " + lanAddress);
                     render();
+                }
+            });
+        } finally {
+            if (locked) releaseInboundSlot();
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (!sendingNow.get()) getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    if (!lanReceiving) AemTransferService.stop(AemTransferActivity.this);
                 }
             });
         }
@@ -4520,7 +4831,9 @@ public class AemTransferActivity extends Activity {
                     out.writeLong(total);
                     for (int index = 0; index < items.size(); index++) {
                         Item item = items.get(index);
-                        out.writeUTF(item.label());
+                        // The relative path (not the flattened label): a folder send keeps
+                        // its structure. A single file arrives as just its name.
+                        out.writeUTF(item.path);
                         out.writeLong(item.size);
                     }
                     out.flush();
@@ -4529,27 +4842,34 @@ public class AemTransferActivity extends Activity {
                     long[] offsets = new long[items.size()];
                     for (int index = 0; index < items.size(); index++) {
                         offsets[index] = in.readLong();
-                        if (offsets[index] < 0 || offsets[index] > items.get(index).size) throw new IOException("Invalid resume point.");
+                        // `size + 1` is the receiver's "already delivered, skip it" sentinel.
+                        if (offsets[index] < 0 || offsets[index] > items.get(index).size + 1L) {
+                            throw new IOException("Invalid resume point.");
+                        }
                         sent += offsets[index];
                     }
                     byte[] buffer = LanTransfer.buffer();
                     for (int index = 0; index < items.size(); index++) {
                         if (sendAborted) throw new IOException("The transfer was cancelled.");
                         Item item = items.get(index);
-                        if (offsets[index] >= item.size) continue;
+                        if (offsets[index] > item.size) continue; // already delivered
                         InputStream source = openItem(item);
                         if (source == null) throw new IOException("Cannot read " + item.label() + ".");
                         try {
-                            // openItem() may be a stream (an app's APK), so copy it to a
-                            // resumed file only when the offset is zero; a resume needs a
-                            // real file, which is what every item source provides.
                             long left = item.size - offsets[index];
                             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-                            long skip = offsets[index];
-                            while (skip > 0L) {
-                                long step = source.skip(skip);
-                                if (step <= 0) break;
-                                skip -= step;
+                            // Hash the bytes the receiver already holds, so the digest
+                            // describes the whole file. Skipping them and hashing only the
+                            // tail (the old behaviour) meant the checksum described
+                            // bytes[offset:], not the file: a corrupt or truncated prefix on
+                            // the receiver still "verified", and the two sides could never
+                            // prove they agreed about the file they were rebuilding.
+                            long remainingPrefix = offsets[index];
+                            while (remainingPrefix > 0L) {
+                                int read = source.read(buffer, 0, (int) Math.min(buffer.length, remainingPrefix));
+                                if (read < 0) throw new IOException("The source file changed while sending.");
+                                digest.update(buffer, 0, read);
+                                remainingPrefix -= read;
                             }
                             int read;
                             while (left > 0L && (read = source.read(buffer, 0, (int) Math.min(buffer.length, left))) > 0) {
@@ -4573,6 +4893,10 @@ public class AemTransferActivity extends Activity {
                             try { source.close(); } catch (Exception ignored) { }
                         }
                     }
+                    // The receiver answers only after every file verified and was
+                    // renamed, so "sent" now means "verified on the other phone".
+                    int result = in.readInt();
+                    if (result != 1) throw new IOException("The other phone could not verify the files.");
                 } catch (Exception failure) {
                     error = describe(failure);
                     logTiming("lan_send_failed", "exception=" + failure.getClass().getSimpleName());
@@ -4615,7 +4939,7 @@ public class AemTransferActivity extends Activity {
     }
 
     private String lanFailureHint() {
-        return "Both phones must be on the same Wi-Fi network.";
+        return "Check that the receiving phone still has Receive on, that both phones are on the same Wi-Fi network, and that its five-character code has not changed.";
     }
 
     /** The sender's simple path: address + five characters, no Wi-Fi Direct involved. */
@@ -4630,9 +4954,21 @@ public class AemTransferActivity extends Activity {
             addCard(card);
             return;
         }
-        card.addView(body("Both phones on the same Wi-Fi: type the address and five-character code shown on the receiving phone. Nothing else to set up."));
+        card.addView(body("Both phones on the same Wi-Fi. Find the other phone below, or type its address and five-character code. Nothing else to set up."));
 
+        // What DNS-SD found. The receiver advertises `_aemlan._tcp` with its code in the
+        // service name, so a tap fills in both fields and nothing has to be read aloud.
+        final ArrayList<String> foundNames = new ArrayList<>();
+        final ArrayList<String> foundHosts = new ArrayList<>();
+        synchronized (lanPeers) {
+            for (java.util.Map.Entry<String, String> peer : lanPeers.entrySet()) {
+                foundNames.add(peer.getKey());
+                foundHosts.add(peer.getValue());
+            }
+        }
         final EditText addressInput = new EditText(this);
+        final EditText codeInput;
+
         addressInput.setHint("192.168.1.20");
         addressInput.setSingleLine(true);
         addressInput.setTextSize(14f);
@@ -4645,7 +4981,7 @@ public class AemTransferActivity extends Activity {
         addressParams.setMargins(0, dp(10), 0, 0);
         card.addView(addressInput, addressParams);
 
-        final EditText codeInput = new EditText(this);
+        codeInput = new EditText(this);
         codeInput.setHint("K7 M2 Q");
         codeInput.setSingleLine(true);
         codeInput.setTextSize(20f);
@@ -4658,6 +4994,37 @@ public class AemTransferActivity extends Activity {
         LinearLayout.LayoutParams codeParams = new LinearLayout.LayoutParams(MATCH, WRAP);
         codeParams.setMargins(0, dp(8), 0, 0);
         card.addView(codeInput, codeParams);
+
+        if (!foundNames.isEmpty()) {
+            card.addView(text("Found on this Wi-Fi", 10.5f, muted()));
+            for (int index = 0; index < foundNames.size(); index++) {
+                final String name = foundNames.get(index);
+                final String host = foundHosts.get(index);
+                // A discovered name is a label the other phone chose, so show it as one; the
+                // code inside it is only a convenience and an unreadable one must leave the
+                // field empty rather than half-filled with something that will be refused.
+                final String foundCode = codeInServiceName(name);
+                final String shownCode = ShortCode.valid(foundCode) ? ShortCode.format(foundCode) : "";
+                TextView peer = pill(name, false, 42);
+                peer.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View view) {
+                        addressInput.setText(host);
+                        codeInput.setText(shownCode);
+                    }
+                });
+                LinearLayout.LayoutParams peerParams = new LinearLayout.LayoutParams(MATCH, dp(42));
+                peerParams.setMargins(0, dp(6), 0, 0);
+                card.addView(peer, peerParams);
+            }
+        }
+        TextView look = pill(lanDiscovering ? "Looking for phones…" : "Look for phones on this Wi-Fi", false, 40);
+        look.setEnabled(!lanDiscovering);
+        look.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { startLanDiscovery(); }
+        });
+        LinearLayout.LayoutParams lookParams = new LinearLayout.LayoutParams(MATCH, dp(40));
+        lookParams.setMargins(0, dp(8), 0, 0);
+        card.addView(look, lookParams);
 
         TextView send = pill("Send on this Wi-Fi", true, 42);
         send.setOnClickListener(new View.OnClickListener() {
@@ -4998,6 +5365,22 @@ public class AemTransferActivity extends Activity {
         File dir = new File(transferDir(), ".resume");
         if (!dir.exists()) dir.mkdirs();
         return dir;
+    }
+
+    /**
+     * The size recorded in a `.done` marker, or -1 when there is no usable marker. A marker
+     * that names a different length than the one just announced belongs to a different file
+     * that happened to share a path, so it is not evidence that this one arrived.
+     */
+    private long readDoneSize(File marker) {
+        if (marker == null || !marker.isFile()) return -1L;
+        try {
+            String text = new String(java.nio.file.Files.readAllBytes(marker.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8).trim();
+            return Long.parseLong(text);
+        } catch (Exception unreadable) {
+            return -1L;
+        }
     }
 
     private File resumeFile(String id, int index, String suffix) {
@@ -5370,6 +5753,10 @@ public class AemTransferActivity extends Activity {
             for (int index = 0; index < items.size(); index++) {
                 Item item = items.get(index);
                 long offset = offsets[index];
+                // Deliberately `>=`: protocol 6's receiver creates a zero-byte file from the
+                // manifest and never reads a digest for it, so sending an empty body here would
+                // leave 32 unread bytes on the wire and desync every file after it. The LAN
+                // path, which has no such branch, uses a size+1 sentinel instead.
                 if (offset >= item.size) continue;
 
                 long itemStartedAt = SystemClock.elapsedRealtime();
@@ -5462,16 +5849,22 @@ public class AemTransferActivity extends Activity {
      * refusing one is a failure the user cannot do anything about.
      */
     private boolean acquireInboundSlot() {
-        synchronized (inboundSenders) {
-            if (inboundSenders.get() >= MAX_INBOUND_SENDERS) return false;
-            inboundSenders.incrementAndGet();
-            return true;
+        // `get() >= max` followed by `incrementAndGet()` is a check-then-act. It is safe today
+        // only because the surrounding block makes it atomic, which means the AtomicInteger
+        // was doing nothing; compare-and-set states the invariant directly and the monitor
+        // disappears. Same reason for the guarded decrement below.
+        for (;;) {
+            int held = inboundSenders.get();
+            if (held >= MAX_INBOUND_SENDERS) return false;
+            if (inboundSenders.compareAndSet(held, held + 1)) return true;
         }
     }
 
     private void releaseInboundSlot() {
-        synchronized (inboundSenders) {
-            if (inboundSenders.get() > 0) inboundSenders.decrementAndGet();
+        for (;;) {
+            int held = inboundSenders.get();
+            if (held <= 0) return;
+            if (inboundSenders.compareAndSet(held, held - 1)) return;
         }
     }
 
@@ -5709,6 +6102,8 @@ public class AemTransferActivity extends Activity {
                     if (index < receiveIds.size()) updateActivity(receiveIds.get(index), AemActivityStore.EVENT_COMPLETED, 0L, 0L, AemActivityStore.STAGE_SAVING, "Saved to Downloads/AEM Transfer");
                     continue;
                 }
+                // Mirrors the sender above: `>=` keeps zero-byte files on the manifest
+                // branch that created them, instead of waiting on a digest nobody sends.
                 if (offset >= header.size) continue;
                 File part = resumeFile(id, index, "part");
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");

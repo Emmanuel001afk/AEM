@@ -20,8 +20,9 @@ export const LAN_PORT = 38178;
 /** mDNS/DNS-SD service type advertised on the Wi-Fi network. */
 export const LAN_SERVICE_TYPE = '_aemlan._tcp';
 
-/** Protocol version carried in the LAN handshake. */
-export const LAN_PROTOCOL = 1;
+/** Protocol version carried in the LAN handshake. 2 = the receiver verifies the whole
+ *  file (including the prefix already on disk) and the manifest carries a relative path. */
+export const LAN_PROTOCOL = 2;
 
 /**
  * Private IPv4 ranges. These are the only addresses a LAN transfer may use: a public
@@ -160,6 +161,27 @@ export function lanFallbackNote(reason: 'refused' | 'timeout' | 'wrong_network')
     case 'wrong_network':
       return 'These phones are not on the same network. Join the same Wi-Fi, or use Wi-Fi Direct.';
   }
+}
+
+/**
+ * The relative path a received file may be written to. Mirrors
+ * `LanTransfer.safeRelativePath`: `..`, empty segments and control characters are
+ * dropped, and segment separators are normalised, so a hostile sender cannot escape
+ * the transfer folder. An empty result means the entry must be refused.
+ */
+export function safeRelativePath(raw: string | null | undefined): string {
+  const value = String(raw ?? '').replace(/\\/g, '/');
+  return value
+    .split('/')
+    .map((segment) =>
+      segment
+        .replace(/[\x00-\x1f]/g, '')
+        .replace(/[\\:*?"<>|]/g, '_')
+        .trim()
+        .slice(0, 120),
+    )
+    .filter((segment) => segment && segment !== '.' && segment !== '..')
+    .join('/');
 }
 
 /**

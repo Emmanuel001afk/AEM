@@ -33,6 +33,25 @@ if "INTERNET" not in s:
         count=1,
     )
 
+# DNS-SD for the "On this Wi-Fi" path. The receiver advertises `_aemlan._tcp` and the sender
+# lists what it finds; multicast state is what makes the advertisement hearable across phones
+# on the same access point. Without these the address+code card is the only way in.
+if "CHANGE_WIFI_MULTICAST_STATE" not in s:
+    s = re.sub(
+        manifest_open,
+        r'\1\n    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
+        s,
+        count=1,
+    )
+
+if "ACCESS_NETWORK_STATE" not in s:
+    s = re.sub(
+        manifest_open,
+        r'\1\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+        s,
+        count=1,
+    )
+
 if "READ_MEDIA_VIDEO" not in s:
     s = re.sub(
         manifest_open,

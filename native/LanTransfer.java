@@ -49,7 +49,14 @@ import java.util.UUID;
  */
 final class LanTransfer {
     static final int PORT = 38178;
-    static final int PROTOCOL = 1;
+    /**
+     * Wire protocol. Bumped to 2 because the receiver now verifies the WHOLE file
+     * (prefix already on disk + arriving bytes) instead of only the bytes of this
+     * attempt, and because the manifest carries a relative path so a folder keeps its
+     * structure. Both changes alter what crosses the socket, so a protocol-1 app in the
+     * field must be refused (and told to update) rather than silently mismatched.
+     */
+    static final int PROTOCOL = 2;
     static final String SERVICE_TYPE = "_aemlan._tcp";
     /** 50 GiB, matching the Wi-Fi Direct path. */
     static final long MAX_FILE_BYTES = 50L * 1024L * 1024L * 1024L;
@@ -145,43 +152,58 @@ final class LanTransfer {
     // ------------------------------------------------------------------ wire format
 
     /**
-     * Handshake, then the manifest, then the bytes. Identical in shape to the Wi-Fi
+     * Protocol 2, handshake then manifest then bytes, identical in shape to the Wi-Fi
      * Direct protocol so the same receiver rules apply:
      *
-     *   int32  protocol = 1
+     *   int32  protocol = 2
      *   utf    transferId
      *   utf    senderName
-     *   utf    sessionCode      (the five characters shown on the receiver)
+     *   utf    sessionCode          the five characters shown on the receiver; expires
      *   utf    senderToken
      *   int32  fileCount
      *   int64  totalBytes
-     *   repeat: utf name, int64 size
-     * then, per file: int64 offset(+ack), bytes, then 32-byte SHA-256.
+     *   repeat: utf relativePath, int64 size        (changed in 2: was a bare name)
+     * then:  int32 1 if accepted, else 0; the receiver then answers with one int64
+     *       resume offset per file; per file: bytes[offset:], then 32-byte SHA-256 of
+     *       the WHOLE file (changed in 2: 1 described only bytes[offset:])
+     * then:  int32 1 once every file verified and was renamed, else 0
      */
-    static byte[] digestOf(File file, long offset) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        if (file == null || !file.exists()) return digest.digest();
-        InputStream input = new BufferedInputStream(new FileInputStream(file));
-        try {
-            byte[] buffer = new byte[256 * 1024];
-            long skipped = offset;
-            while (skipped > 0) {
-                long step = input.skip(skipped);
-                if (step <= 0) break;
-                skipped -= step;
-            }
-            int read;
-            while ((read = input.read(buffer)) > 0) digest.update(buffer, 0, read);
-        } finally {
-            try { input.close(); } catch (Exception ignored) { }
-        }
-        return digest.digest();
-    }
-
     static String hex(byte[] bytes) {
         StringBuilder out = new StringBuilder(bytes.length * 2);
         for (byte value : bytes) out.append(String.format(java.util.Locale.US, "%02x", value));
         return out.toString();
+    }
+
+    /**
+     * A relative path that cannot escape the destination directory, keeping the
+     * sub-folders a folder send needs. Returns "" when nothing usable is left, so the
+     * caller refuses the manifest entry rather than inventing a name. `..`, absolute
+     * paths, empty segments, control characters and Windows-reserved names are dropped
+     * or rejected exactly as the Wi-Fi Direct receiver does (`safePath`).
+     */
+    static String safeRelativePath(String raw) {
+        if (raw == null) return "";
+        String value = raw.replace('\\', '/');
+        StringBuilder out = new StringBuilder();
+        String[] segments = value.split("/");
+        for (int index = 0; index < segments.length; index++) {
+            String part = segments[index]
+                    .replaceAll("[\\x00-\\x1F]", "")
+                    .replaceAll("[\\\\:*?\"<>|]", "_")
+                    .trim();
+            if (part.isEmpty() || ".".equals(part) || "..".equals(part)) continue;
+            if (part.length() > 120) part = part.substring(0, 120);
+            if (out.length() > 0) out.append('/');
+            out.append(part);
+        }
+        return out.toString();
+    }
+
+    /** The last segment of a relative path: the file name that actually lands on disk. */
+    static String baseName(String path) {
+        if (path == null) return "";
+        int slash = path.lastIndexOf('/');
+        return slash < 0 ? path : path.substring(slash + 1);
     }
 
     /** A name that cannot escape the destination directory. */
@@ -242,10 +264,13 @@ final class LanTransfer {
 
     /** A file the sender announced, with the offset the receiver already holds. */
     static final class Entry {
+        /** Destination path relative to the transfer folder; may contain sub-folders. */
+        final String path;
+        /** Final path segment, always a safe single file name. */
         final String name;
         final long size;
         long offset = 0L;
-        Entry(String name, long size) { this.name = name; this.size = size; }
+        Entry(String path, String name, long size) { this.path = path; this.name = name; this.size = size; }
     }
 
     /**
@@ -260,26 +285,44 @@ final class LanTransfer {
         ArrayList<Entry> entries = new ArrayList<>();
         long declared = 0L;
         for (int index = 0; index < count; index++) {
-            String name = safeName(in.readUTF());
-            if (name.isEmpty()) throw new IOException("Invalid file name.");
+            // Protocol 2: a relative path, so a folder send keeps its structure.
+            String path = safeRelativePath(in.readUTF());
+            String name = baseName(path);
+            if (path.isEmpty() || name.isEmpty()) throw new IOException("Invalid file name.");
             long size = in.readLong();
             if (size < 0 || size > MAX_FILE_BYTES) throw new IOException("Invalid file size.");
             declared += size;
             if (declared > MAX_TOTAL_BYTES) throw new IOException("The transfer is too large.");
-            entries.add(new Entry(name, size));
+            entries.add(new Entry(path, name, size));
         }
         if (totalOut != null && totalOut.length > 0) totalOut[0] = declared;
         return entries;
     }
 
     /**
-     * Receive one file body at a known offset, verify it, then move it into place.
-     * The `.part` file is the resume point: it is never renamed until the hash matches.
+     * Receive one file body at a known offset, verify the WHOLE file, then move it into
+     * place. The `.part` file is the resume point: it is never renamed until the hash
+     * matches.
+     *
+     * Why the prefix is hashed. The previous version hashed only the bytes that arrived
+     * in this attempt, and the sender hashed only the bytes it sent after its own skip,
+     * so the two agreed — but the digest described `bytes[offset:]`, never the file. A
+     * `.part` that had been truncated, corrupted on disk, or overwritten by a different
+     * file with the same name still verified, and the resulting file was published with
+     * a matching-looking SHA-256. Both sides now commit to the whole file, exactly as the
+     * Wi-Fi Direct path does (`AemTransferActivity.runSend`): the receiver re-reads its
+     * committed prefix into the digest before the arriving bytes are folded in.
      */
     static File receiveFile(DataInputStream in, File directory, File resumeDirectory, Entry entry,
                             long[] committedOut) throws IOException {
-        File partial = new File(resumeDirectory, entry.name + ".part");
-        File target = uniqueTarget(directory, entry.name);
+        // Key the partial on the whole relative path, not just the file name: two folders in
+        // one selection can both hold `photo.jpg`, and a name-only key made them share a single
+        // `.part`. A prefix fingerprint keeps the result inside the 255-byte name limit even
+        // for a deeply nested path.
+        File partial = new File(resumeDirectory, partialName(entry));
+        // The final name is chosen at rename time, not now: a resume usually finds the
+        // previous attempt's finished file already in place, and deciding `name (1).ext`
+        // up front turned every resume into a silent duplicate copy of the whole file.
         FileOutputStream out = new FileOutputStream(partial, entry.offset > 0L);
         MessageDigest digest;
         try {
@@ -290,6 +333,19 @@ final class LanTransfer {
         long written = entry.offset;
         try {
             byte[] buffer = new byte[256 * 1024];
+            if (entry.offset > 0L) {
+                // Fold the bytes already committed to disk into the digest, so the hash
+                // covers the whole file even when only the tail crossed the wire.
+                long prefixLeft = entry.offset;
+                try (InputStream prefix = new BufferedInputStream(new FileInputStream(partial), 256 * 1024)) {
+                    while (prefixLeft > 0L) {
+                        int read = prefix.read(buffer, 0, (int) Math.min(buffer.length, prefixLeft));
+                        if (read < 0) throw new IOException("The saved partial file is shorter than its resume point.");
+                        digest.update(buffer, 0, read);
+                        prefixLeft -= read;
+                    }
+                }
+            }
             long left = entry.size - entry.offset;
             while (left > 0L) {
                 int read = in.read(buffer, 0, (int) Math.min(buffer.length, left));
@@ -308,11 +364,64 @@ final class LanTransfer {
         in.readFully(expected);
         byte[] actual = digest.digest();
         if (!MessageDigest.isEqual(expected, actual)) {
-            // Keep the partial: the sender can be asked to resend only what is wrong.
+            // A mismatch means what is on disk is not what the sender hashed, so the
+            // committed prefix cannot be trusted either: drop the partial instead of
+            // resuming from bytes that would keep failing the same check forever.
+            try { partial.delete(); } catch (Exception ignored) { }
             throw new IOException("The received file did not match its checksum.");
         }
+        File target = targetFor(directory, entry);
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            throw new IOException("Cannot create the destination folder.");
+        }
         if (!partial.renameTo(target)) throw new IOException("Could not save the received file.");
+        // Same marker the Wi-Fi Direct path uses: this relative path has already been
+        // delivered. Without it a re-sent batch re-copies files it already has (including
+        // zero-byte ones, which have no `.part` left behind to prove anything), and every
+        // re-copy becomes `name (1).ext`. Best-effort: failing to write it costs a duplicate,
+        // not the file.
+        try {
+            java.nio.file.Files.write(new File(resumeDirectory, partialName(entry) + ".done").toPath(),
+                    String.valueOf(entry.size).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception ignored) { }
         return target;
+    }
+
+    /**
+     * The resume file for one manifest entry. Stable across attempts (so a resume finds it)
+     * and distinct per relative path (so `a/photo.jpg` and `b/photo.jpg` never share one).
+     */
+    static String partialName(Entry entry) {
+        String path = entry.path == null || entry.path.isEmpty() ? entry.name : entry.path;
+        String flat = path.replace('/', '_');
+        if (flat.length() <= 180) return flat + ".part";
+        String fingerprint;
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256")
+                    .digest(path.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder();
+            for (int index = 0; index < 8; index++) hex.append(String.format(java.util.Locale.US, "%02x", hash[index]));
+            fingerprint = hex.toString();
+        } catch (Exception missing) {
+            fingerprint = Integer.toHexString(path.hashCode());
+        }
+        String tail = entry.name.length() > 100 ? entry.name.substring(entry.name.length() - 100) : entry.name;
+        return fingerprint + "-" + tail + ".part";
+    }
+
+    /**
+     * Where a verified file should land. The name is resolved now (after verification),
+     * so a resume never duplicates a file that was already finished, but a genuinely
+     * different file with the same name still gets `name (1).ext`.
+     */
+    static File targetFor(File directory, Entry entry) {
+        String path = entry.path == null || entry.path.isEmpty() ? entry.name : entry.path;
+        File direct = new File(directory, path);
+        if (!direct.exists()) return direct;
+        File parent = direct.getParentFile();
+        File sibling = uniqueTarget(parent == null ? directory : parent, entry.name);
+        return sibling;
     }
 
     static File uniqueTarget(File directory, String name) {
@@ -398,6 +507,15 @@ final class LanTransfer {
         ArrayList<File> copy = new ArrayList<>(files == null ? Collections.<File>emptyList() : files);
         Collections.sort(copy, (left, right) -> left.getName().compareToIgnoreCase(right.getName()));
         return copy;
+    }
+
+    /**
+     * A wrong code costs an attempt. `failures` is clamped so a long-running receiver cannot
+     * overflow it, and the caller compares against its own limit rather than this method
+     * deciding, so the policy stays in one place per platform.
+     */
+    static int noteCodeFailure(int failures) {
+        return failures >= Integer.MAX_VALUE - 1 ? Integer.MAX_VALUE : Math.max(0, failures) + 1;
     }
 
     /** Used by the receiver to tell "wrong code" apart from "not receiving". */

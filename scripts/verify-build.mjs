@@ -99,6 +99,59 @@ check("Android notifications and background downloads are wired", () => {
   if (!fs.readFileSync("native/LanTransfer.java", "utf8").includes("_aemlan._tcp"))
     throw new Error("the LAN receiver must advertise a service other phones can find");
 
+  // The LAN receiver must carry the same safeguards as the Wi-Fi Direct one: it briefly
+  // did not, and an audit found a resume whose checksum never covered the whole file.
+  const lanTransfer = fs.readFileSync("native/LanTransfer.java", "utf8");
+  for (const guard of ["long prefixLeft = entry.offset;", "targetFor(directory, entry)", "safeRelativePath"])
+    if (!lanTransfer.includes(guard))
+      throw new Error(`LanTransfer lost whole-file verification or path structure: ${guard}`);
+  if (/static final int PROTOCOL = 1;/.test(lanTransfer))
+    throw new Error("LanTransfer must not claim protocol 1: the digest and manifest changed");
+  for (const guard of ["acquireInboundSlot()", "FLAG_KEEP_SCREEN_ON", "out.writeInt(1)"])
+    if (!activity.includes(guard))
+      throw new Error(`the LAN receive path lost its safeguards: ${guard}`);
+
+  // A LAN code faces every phone on the network, so it must expire and must not be
+  // guessable indefinitely. The shared domain file is the source of the lifetime.
+  const domainLink = fs.readFileSync("src/domain/transferLink.ts", "utf8");
+  const lifetime = /export const CODE_LIFETIME_MS = ([^;]+);/.exec(domainLink);
+  if (!lifetime) throw new Error("CODE_LIFETIME_MS disappeared from the transfer domain");
+  for (const guard of ["LAN_CODE_LIFETIME_MS", "LAN_CODE_ATTEMPTS", "refreshLanCode()", "noteCodeFailure("])
+    if (!activity.includes(guard))
+      throw new Error(`the LAN code lost its expiry or rate limit: ${guard}`);
+
+  // `_aemlan._tcp` used to be a constant nothing read: the receiver advertised nothing and
+  // no sender looked. That is what made people type an IP address off another screen.
+  for (const guard of ["NsdManager", "registerLanService", "startLanDiscovery", "resolveService"])
+    if (!activity.includes(guard))
+      throw new Error(`the LAN path lost DNS-SD discovery: ${guard}`);
+  if (activity.includes('"_aemlan._tcp"'))
+    throw new Error("the LAN service type must come from LanTransfer.SERVICE_TYPE, not a second literal");
+
+  // Two folders in one selection can both hold `photo.jpg`, so the resume file must be keyed
+  // on the relative path. Both sides must agree on that key or a resume silently restarts.
+  for (const guard of ["partialName(entry)", "targetFor(directory, entry)"])
+    if (!lanTransfer.includes(guard))
+      throw new Error(`LanTransfer lost a resume key invariant: ${guard}`);
+  if (activity.includes("entry.name + \".part\""))
+    throw new Error("the LAN receiver must key its partial on partialName(), not the bare file name");
+  if (!activity.includes("LanTransfer.partialName(entry)"))
+    throw new Error("the LAN receiver must ask LanTransfer for the partial name");
+  // "Nothing left to send" must be expressible for a zero-byte file, which is why the
+  // receiver answers size+1 and not size. `offset >= size` silently dropped empty files.
+  if (!activity.includes("entry.size + 1L"))
+    throw new Error("the LAN receiver lost its already-delivered sentinel; zero-byte files will be skipped again");
+  if (!activity.includes("offsets[index] > item.size"))
+    throw new Error("the LAN sender must skip only offsets past the end, not offsets at the end");
+  // The two protocols legitimately differ: protocol 6 creates a zero-byte file from the
+  // manifest and must not receive a body for it, while the LAN path has no such branch and
+  // needs the sentinel. Assert both shapes, so "unifying" them breaks a test rather than a
+  // transfer.
+  if (activity.includes("entry.offset >= entry.size"))
+    throw new Error("`offset >= size` skips zero-byte files on the LAN path: use the sentinel");
+  if (!activity.includes("if (offset >= header.size) continue;"))
+    throw new Error("protocol 6 must keep zero-byte files on its manifest branch");
+
   const linkRules = fs.readFileSync("src/domain/linkFailure.ts", "utf8");
   const linkMirror = fs.readFileSync("electron/transfer/linkFailure.ts", "utf8");
   if (linkRules !== linkMirror) throw new Error("electron/transfer/linkFailure.ts must mirror src/domain/linkFailure.ts");
