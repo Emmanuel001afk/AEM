@@ -517,7 +517,10 @@ export class PeerTransferService {
     for (const file of files) {
       const stat = await fs.promises.stat(file).catch(() => null);
       if (!stat?.isFile()) throw new Error(`${path.basename(file)} is not a readable regular file`);
-      if (!stat.size) throw new Error(`${path.basename(file)} is empty`);
+      // A zero-byte file is a legitimate file. The manifest, chunk loop and /complete all
+      // handle size 0 (the offer returns `complete` immediately), so refusing it here only
+      // made this channel stricter than protocol 6 and `aem-lan/1` for no safety gain.
+
       if (stat.size > PEER_MAX_FILE) throw new Error(`${path.basename(file)} exceeds the ${limitLabel(PEER_MAX_FILE)} per-file limit`);
       const id = randomId();
       const record: TransferRecord = {
@@ -644,7 +647,11 @@ export class PeerTransferService {
             continue;
           }
           if (res.status === 200) {
-            t.offset = Number(JSON.parse(res.body.toString())?.offset) ?? t.offset;
+            // The receiver is authoritative about the committed offset, but a reply that
+            // omits it must not become NaN: `NaN < size` is false, so the loop would exit,
+            // POST /complete and fail with a misleading "file is incomplete" from the peer.
+            const reported = Number(JSON.parse(res.body.toString())?.offset);
+            t.offset = Number.isSafeInteger(reported) && reported >= 0 ? reported : t.offset;
             t.updatedAt = Date.now();
             this.progress(t, peer);
             break;

@@ -116,8 +116,13 @@ has no receiver token and is intentionally not a valid Send target.
 ## Receive flow
 
 0. **On this Wi-Fi** (the simple path, no Wi-Fi Direct): the receive screen opens a socket on
-   the local network and shows the address plus a five-character code. Any phone on the same
-   Wi-Fi sends to it by typing both. Nothing is negotiated, so there is no group to wait for.
+   the local network, advertises itself as `_aemlan._tcp`, and shows the address plus a
+   five-character code. The sender lists the phones it finds and fills in both fields from one
+   tap; typing the address and code by hand still works, and is what you fall back to on a
+   network that blocks multicast discovery. Nothing is negotiated, so there is no group to wait
+   for. The code is not a permanent key: it expires after five minutes and is replaced after
+   five wrong guesses, because this socket faces every phone on the network rather than only the
+   members of a Wi-Fi Direct group.
 
 1. **Start receiving** (Wi-Fi Direct, kept for when there is no shared network) binds the local
    server, creates the Wi-Fi Direct group (the receiver is the group owner) and advertises the
@@ -127,8 +132,14 @@ has no receiver token and is intentionally not a valid Send target.
 3. Every incoming connection must present the current session token and a
    non-empty sender token. Files then wait for explicit acceptance.
 4. Received files are written as `.part` files under
-   `Downloads/AEM Transfer/.resume/`, verified, and moved into
-   `Downloads/AEM Transfer/`. Duplicate names become `name (1).ext`.
+   `Downloads/AEM Transfer/.resume/`, verified against the SHA-256 of the **whole** file (the
+   bytes already on disk are re-read and folded into the hash, so a resumed transfer cannot
+   publish a checksum that never covered its own prefix), and only then moved into
+   `Downloads/AEM Transfer/`. A mismatch deletes the partial rather than resuming from bytes
+   that would fail the same way forever. The destination name is chosen after verification, so
+   resuming a finished file does not leave a `name (1).ext` duplicate behind. A genuinely
+   different file with the same name still becomes `name (1).ext`, and a folder send keeps its
+   sub-folders instead of flattening them.
 
 5. The receive card shows a **five-character connect code** (for example `K7 M2 Q`) with Copy
    and Share, and a **Reachable at 192.168.49.1** line. The code is the receiver's session token:

@@ -2,6 +2,9 @@ import fs from "fs";
 import path from "path";
 import { execSync } from "child_process";
 
+/** Occurrences of a literal string in a source file. */
+const count = (text, needle) => text.split(needle).length - 1;
+
 console.log("🔍 AEM Store Build Verification");
 console.log("==============================");
 let failed = 0;
@@ -98,6 +101,98 @@ check("Android notifications and background downloads are wired", () => {
     if (!activity.includes(guard)) throw new Error(`the Android activity lost the LAN path: ${guard}`);
   if (!fs.readFileSync("native/LanTransfer.java", "utf8").includes("_aemlan._tcp"))
     throw new Error("the LAN receiver must advertise a service other phones can find");
+
+  // The LAN receiver must carry the same safeguards as the Wi-Fi Direct one: it briefly
+  // did not, and an audit found a resume whose checksum never covered the whole file.
+  const lanTransfer = fs.readFileSync("native/LanTransfer.java", "utf8");
+  for (const guard of ["long prefixLeft = entry.offset;", "targetFor(directory, entry)", "safeRelativePath"])
+    if (!lanTransfer.includes(guard))
+      throw new Error(`LanTransfer lost whole-file verification or path structure: ${guard}`);
+  if (/static final int PROTOCOL = 1;/.test(lanTransfer))
+    throw new Error("LanTransfer must not claim protocol 1: the digest and manifest changed");
+  for (const guard of ["acquireInboundSlot()", "FLAG_KEEP_SCREEN_ON", "out.writeInt(1)"])
+    if (!activity.includes(guard))
+      throw new Error(`the LAN receive path lost its safeguards: ${guard}`);
+
+  // A LAN code faces every phone on the network, so it must expire and must not be
+  // guessable indefinitely. The shared domain file is the source of the lifetime.
+  const domainLink = fs.readFileSync("src/domain/transferLink.ts", "utf8");
+  const lifetime = /export const CODE_LIFETIME_MS = ([^;]+);/.exec(domainLink);
+  if (!lifetime) throw new Error("CODE_LIFETIME_MS disappeared from the transfer domain");
+  for (const guard of ["LAN_CODE_LIFETIME_MS", "LAN_CODE_ATTEMPTS", "refreshLanCode()", "noteCodeFailure("])
+    if (!activity.includes(guard))
+      throw new Error(`the LAN code lost its expiry or rate limit: ${guard}`);
+
+  // `_aemlan._tcp` used to be a constant nothing read: the receiver advertised nothing and
+  // no sender looked. That is what made people type an IP address off another screen.
+  for (const guard of ["NsdManager", "registerLanService", "startLanDiscovery", "resolveService"])
+    if (!activity.includes(guard))
+      throw new Error(`the LAN path lost DNS-SD discovery: ${guard}`);
+  if (activity.includes('"_aemlan._tcp"'))
+    throw new Error("the LAN service type must come from LanTransfer.SERVICE_TYPE, not a second literal");
+
+  // Two folders in one selection can both hold `photo.jpg`, so the resume file must be keyed
+  // on the relative path. Both sides must agree on that key or a resume silently restarts.
+  for (const guard of ["partialName(entry)", "targetFor(directory, entry)"])
+    if (!lanTransfer.includes(guard))
+      throw new Error(`LanTransfer lost a resume key invariant: ${guard}`);
+  if (activity.includes("entry.name + \".part\""))
+    throw new Error("the LAN receiver must key its partial on partialName(), not the bare file name");
+  if (!activity.includes("LanTransfer.partialName(entry)"))
+    throw new Error("the LAN receiver must ask LanTransfer for the partial name");
+  // "Nothing left to send" must be expressible for a zero-byte file, which is why the
+  // receiver answers size+1 and not size. `offset >= size` silently dropped empty files.
+  if (!activity.includes("entry.size + 1L"))
+    throw new Error("the LAN receiver lost its already-delivered sentinel; zero-byte files will be skipped again");
+  if (!activity.includes("offsets[index] > item.size"))
+    throw new Error("the LAN sender must skip only offsets past the end, not offsets at the end");
+
+  // Received files are written inside app-private storage, so "saved to Downloads/AEM Transfer"
+  // is only true if a copy is actually published where a file manager can see it. One constant
+  // says where, so no surface can drift into a different claim.
+  if (!activity.includes("private static final String SAVED_WHERE"))
+    throw new Error("the received-file location must come from one constant");
+  // Count only real string literals: the constant itself, plus any `"Downloads/AEM Transfer"`
+  // used as a value. Comments are allowed to name the path.
+  const hardCodedPath = (activity.match(/"Downloads\/AEM Transfer"/g) ?? []).length;
+  if (hardCodedPath > 1)
+    throw new Error(`a received-file path is hard-coded again (${hardCodedPath} literals); use SAVED_WHERE`);
+  // app/ is not the shipping app and its manager moves no bytes. Its Transfer tab must point at
+  // the screen that works rather than offering buttons that scan and then do nothing.
+  const legacySupport = fs.readFileSync("app/src/main/java/com/aem/store/AemStoreSupport.kt", "utf8");
+  const legacyMain = fs.readFileSync("app/src/main/java/com/aem/store/MainActivity.kt", "utf8");
+  if (!legacyMain.includes("openAemTransfer"))
+    throw new Error("the legacy Transfer tab must open the real AEM Transfer screen");
+  if (legacySupport.includes("Connecting to "))
+    throw new Error("the legacy transfer manager must not claim to connect when it opens no socket");
+  if (!legacySupport.includes("AemTransferActivity"))
+    throw new Error("the legacy transfer manager must name the implementation that actually transfers");
+
+  // The hint appended to a failed transfer must be chosen from the failure, not from a guess:
+  // "both phones on the same Wi-Fi" next to a checksum error sends people to the wrong screen.
+  if (!activity.includes("private String lanFailureHint(String failure)"))
+    throw new Error("the LAN failure hint must depend on what failed");
+  if (!activity.includes('text.contains("checksum")'))
+    throw new Error("a checksum failure must not be described as a network problem");
+
+  // A 50 GiB offer on a phone with 3 GiB free has to be refused before anyone confirms it.
+  for (const guard of ["LanTransfer.spaceProblem(", "FREE_SPACE_MARGIN", "ran out of space while saving"])
+    if (!activity.includes(guard) && !lanTransfer.includes(guard))
+      throw new Error(`the receive paths lost their free-space preflight: ${guard}`);
+  if (!activity.includes("MediaStore.Downloads.EXTERNAL_CONTENT_URI"))
+    throw new Error("received files must be published to the public Download folder on Android 10+");
+  if (count(activity, "publishToDownloads(") < 4)
+    throw new Error("every receive path must publish its verified file");
+  if (!fs.readFileSync("native/patch_android_manifest.py", "utf8").includes("WRITE_EXTERNAL_STORAGE"))
+    throw new Error("Android 8-9 needs WRITE_EXTERNAL_STORAGE to publish a received file");
+  // The two protocols legitimately differ: protocol 6 creates a zero-byte file from the
+  // manifest and must not receive a body for it, while the LAN path has no such branch and
+  // needs the sentinel. Assert both shapes, so "unifying" them breaks a test rather than a
+  // transfer.
+  if (activity.includes("entry.offset >= entry.size"))
+    throw new Error("`offset >= size` skips zero-byte files on the LAN path: use the sentinel");
+  if (!activity.includes("if (offset >= header.size) continue;"))
+    throw new Error("protocol 6 must keep zero-byte files on its manifest branch");
 
   const linkRules = fs.readFileSync("src/domain/linkFailure.ts", "utf8");
   const linkMirror = fs.readFileSync("electron/transfer/linkFailure.ts", "utf8");

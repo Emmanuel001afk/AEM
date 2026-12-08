@@ -438,8 +438,17 @@ private fun AemApp(onDownload:(StoreApp)->Unit,onOpen:(StoreApp)->Unit,transfer:
     }
 }
 
-@Composable
-private fun TransferPanel(context:Context,transfer:AemTransferManager,state:AemTransferState,downloads:List<DownloadRow>) {
+/**
+ * Open the screen that really transfers. `AemTransferActivity` lives in `native/` and is copied
+ * into the built project by CI, so it is addressed by class name rather than by a compile-time
+ * reference: this module has to build whether or not that copy has happened.
+ */
+private fun openAemTransfer(context:Context) {
+    val intent = Intent().setClassName(context, "com.aem.store.AemTransferActivity")
+    try { context.startActivity(intent) }
+    catch (missing: Exception) { Toast.makeText(context, "AEM Transfer is not installed in this build.", Toast.LENGTH_LONG).show() }
+}
+@Composable private fun TransferPanel(context:Context,transfer:AemTransferManager,state:AemTransferState,downloads:List<DownloadRow>) {
     var mode by remember { mutableIntStateOf(0) }
     val launcher=androidx.activity.compose.rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) transfer.chooseFiles(uris)
@@ -451,6 +460,11 @@ private fun TransferPanel(context:Context,transfer:AemTransferManager,state:AemT
             FilterChip(selected=mode==1,onClick={mode=1},label={Text("Receive")})
             FilterChip(selected=mode==2,onClick={mode=2},label={Text("Downloads")})
         }
+        // This module is not the shipping app (CI builds a Capacitor project from native/*.java),
+        // and its transfer manager moves no bytes. Rather than show buttons that scan and then do
+        // nothing, the Transfer tab points at the screen that actually transfers.
+        Text("AEM Transfer is a separate screen: it sends over this Wi-Fi or Wi-Fi Direct, with a five-character code and a checksum on every file.",color=MaterialTheme.colorScheme.onSurfaceVariant)
+        Button(onClick={openAemTransfer(context)}) { Text("Open AEM Transfer") }
         if (mode==0) {
             Text("Send files directly to another AEM phone.",color=MaterialTheme.colorScheme.onSurfaceVariant)
             Button(onClick={

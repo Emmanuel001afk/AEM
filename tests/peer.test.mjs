@@ -109,6 +109,27 @@ test('paired PCs transfer files both ways with chunk hashes, whole-file verifica
  assert.deepEqual(await fs.readFile(saved),bytes,'removing a finished queue row never deletes the saved file');
 });
 
+test('a zero-byte file is a real file here too, and an offset-less chunk reply cannot stall the sender',async t=>{
+ const f=await fixture(t);
+ // This channel used to refuse empty files outright. They are legitimate and the other two
+ // channels accept them; the chunk loop simply never runs.
+ const empty=path.join(f.dir,'empty.txt');
+ await fs.writeFile(empty,Buffer.alloc(0));
+ await f.bob.send(f.alice.status().id,[empty]);
+ const received=await until('empty file completion',()=>f.alice.status().transfers.find(x=>['complete','failed'].includes(x.state)));
+ assert.equal(received.state,'complete',received.error??'');
+ assert.equal(received.size,0);
+ assert.equal(received.sha256,digest(Buffer.alloc(0)));
+ assert.deepEqual(await fs.readFile(path.join(f.alice.status().receiveDir,`${received.id}-empty.txt`)),Buffer.alloc(0));
+ // The commit reply is authoritative only when it actually carries a safe offset. `Number(undefined)`
+ // is NaN, `NaN < size` is false, so the old code fell out of the loop and POSTed /complete for a
+ // file with nothing written — which the receiver correctly refused as "File is incomplete", leaving
+ // the sender convinced it had finished. Nothing about that may be resurrected.
+ const source=await fs.readFile('electron/transfer/peer.ts','utf8');
+ assert.match(source,/Number\.isSafeInteger\(reported\)/,'an omitted offset must fall back, not become NaN');
+ assert.doesNotMatch(source,/Number\([^)]*\)\s*\?\?\s*t\.offset/,'the NaN-producing pattern must not come back');
+});
+
 test('a declined receive saves nothing and the sender is told instead of retrying silently',async t=>{
  const f=await fixture(t,{receive:r=>r.name!=='private.bin'});
  const source=path.join(f.dir,'private.bin');

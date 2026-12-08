@@ -178,6 +178,16 @@ class AemTransferManager(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
+    /**
+     * This module is NOT the shipping transfer implementation. It builds a Wi-Fi Direct group
+     * and nothing else: no socket, no bytes, no hash, no consent, no resume. The real path is
+     * `native/AemTransferActivity` (protocol 6) and `native/LanTransfer`, which CI copies into the
+     * Capacitor project it actually builds.
+     *
+     * The buttons stay because this screen is still the way into the working one (see
+     * `openAemTransfer`), but they must not pretend to send: a status line that says
+     * "Connecting…" and then never moves is the bug this comment exists to prevent coming back.
+     */
     fun connectAndSend(peer: AemTransferPeer) {
         if (!hasPermission() || selectedUris.isEmpty()) {
             update(state.copy(status = "Select files and grant nearby permission first"))
@@ -188,7 +198,9 @@ class AemTransferManager(private val context: Context) {
         val cfg = WifiP2pConfig().apply { deviceAddress = peer.address }
         mgr.connect(ch, cfg, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                update(state.copy(status = "Connecting to ${peer.name}…"))
+                // Deliberately not "Connecting…": this class never opens a socket. Saying it is
+                // connecting is how a person ends up waiting for a transfer that cannot start.
+                update(state.copy(status = "Choose files in AEM Transfer to send to ${peer.name}"))
             }
 
             override fun onFailure(reason: Int) {
@@ -207,7 +219,8 @@ class AemTransferManager(private val context: Context) {
         val ch = channel ?: return
         mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                update(state.copy(status = "Ready to receive on Wi-Fi Direct"))
+                // The group is real; the receiver is not. Name the screen that has one.
+                update(state.copy(status = "Group ready. Open AEM Transfer to receive."))
             }
 
             override fun onFailure(reason: Int) {

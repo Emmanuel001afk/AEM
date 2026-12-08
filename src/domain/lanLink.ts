@@ -20,8 +20,9 @@ export const LAN_PORT = 38178;
 /** mDNS/DNS-SD service type advertised on the Wi-Fi network. */
 export const LAN_SERVICE_TYPE = '_aemlan._tcp';
 
-/** Protocol version carried in the LAN handshake. */
-export const LAN_PROTOCOL = 1;
+/** Protocol version carried in the LAN handshake. 2 = the receiver verifies the whole
+ *  file (including the prefix already on disk) and the manifest carries a relative path. */
+export const LAN_PROTOCOL = 2;
 
 /**
  * Private IPv4 ranges. These are the only addresses a LAN transfer may use: a public
@@ -163,9 +164,32 @@ export function lanFallbackNote(reason: 'refused' | 'timeout' | 'wrong_network')
 }
 
 /**
- * A join code for the LAN path, which is only worth showing when the address it
- * carries is reachable. It is the same five-character idea as the Wi-Fi Direct code:
- * short fields only, and nothing the sender has to transpose by hand.
+ * The relative path a received file may be written to. Mirrors
+ * `LanTransfer.safeRelativePath`: `..`, empty segments and control characters are
+ * dropped, and segment separators are normalised, so a hostile sender cannot escape
+ * the transfer folder. An empty result means the entry must be refused.
+ */
+export function safeRelativePath(raw: string | null | undefined): string {
+  const value = String(raw ?? '').replace(/\\/g, '/');
+  return value
+    .split('/')
+    .map((segment) =>
+      segment
+        .replace(/[\x00-\x1f]/g, '')
+        .replace(/[\\:*?"<>|]/g, '_')
+        .trim()
+        .slice(0, 120),
+    )
+    .filter((segment) => segment && segment !== '.' && segment !== '..')
+    .join('/');
+}
+
+/**
+ * A join code for the LAN path. **Not used by the Android screen**, which gathers the address
+ * and code in two separate inputs and dials from `LanTransfer`. It stays because it is the
+ * compact form the phone-to-phone path would use if it ever moved to one field — and because
+ * being unit-tested is not the same as being wired in, which is worth saying out loud rather
+ * than leaving a reader to assume. See `docs/transfer-audit-all-platforms.md` §1.8.
  */
 export function lanJoinCode(address: string, code: string): string {
   const reading = readLan(address, true);
