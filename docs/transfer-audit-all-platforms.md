@@ -406,10 +406,17 @@ be confused.
 
 ## 8. Fix order and status
 
-Items 1–6 below are **implemented in this branch**. Every one is covered by a machine check, and
-every one is still *unproven on hardware*: nothing here has been compiled with a JDK or run on two
-phones, so "fixed" means "the code and its guards exist and the reasoning is written down", not
-"observed working". The verification column says which is which.
+Every item below except §1.8's dead exports is **implemented in this branch**. Each is covered by a
+machine check, and each guard was confirmed to fail when its invariant is broken — a check that
+cannot fail is decoration.
+
+What none of this proves: nothing here has been compiled with a JDK, run on a device, or run on two
+phones. `scripts/check-native-java.py` parses the Java and resolves cross-file calls; it does not
+typecheck. `scripts/verify-build.mjs` asserts strings and symbol names. So "fixed" in this table
+means *the code, its guards and the reasoning exist*, and the Hardware column says so rather than
+implying otherwise. The honest summary is that the LAN path went from "audited by reading" to
+"audited by reading, with the defects the reading found repaired and pinned" — the step from there
+to "it works" is two phones, and nobody has run it.
 
 | # | Fix | Verified by | Hardware |
 |---|---|---|---|
