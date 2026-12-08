@@ -185,9 +185,11 @@ export function safeRelativePath(raw: string | null | undefined): string {
 }
 
 /**
- * A join code for the LAN path, which is only worth showing when the address it
- * carries is reachable. It is the same five-character idea as the Wi-Fi Direct code:
- * short fields only, and nothing the sender has to transpose by hand.
+ * A join code for the LAN path. **Not used by the Android screen**, which gathers the address
+ * and code in two separate inputs and dials from `LanTransfer`. It stays because it is the
+ * compact form the phone-to-phone path would use if it ever moved to one field — and because
+ * being unit-tested is not the same as being wired in, which is worth saying out loud rather
+ * than leaving a reader to assume. See `docs/transfer-audit-all-platforms.md` §1.8.
  */
 export function lanJoinCode(address: string, code: string): string {
   const reading = readLan(address, true);

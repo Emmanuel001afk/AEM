@@ -44,6 +44,17 @@ if "CHANGE_WIFI_MULTICAST_STATE" not in s:
         count=1,
     )
 
+# Received files are copied into the public Download folder so a file manager can find them.
+# Android 10+ does that through MediaStore with no permission; 8-9 needs this, and it must not
+# be requested on newer versions.
+if "WRITE_EXTERNAL_STORAGE" not in s:
+    s = re.sub(
+        manifest_open,
+        r'\1\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />',
+        s,
+        count=1,
+    )
+
 if "ACCESS_NETWORK_STATE" not in s:
     s = re.sub(
         manifest_open,

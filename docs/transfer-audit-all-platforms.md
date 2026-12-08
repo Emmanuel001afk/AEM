@@ -175,6 +175,14 @@ for exactly this.
   and guarded by `scripts/verify-build.mjs`, which makes the green build look like the *decision
   logic is in use* when the Android screen actually re-implements it inline.
 
+  **Partially addressed.** `LAN_PROTOCOL` now mirrors the Java constant and `safeRelativePath` is
+  the tested mirror of `LanTransfer.safeRelativePath`, so the two files that *are* mirrored stay
+  honest as a pair. `lanJoinCode` now carries a doc comment stating plainly that the Android screen
+  does not call it, so a reader is not left to infer otherwise. The rest — `lanReadiness`,
+  `routeOrder`, `lanFallbackNote` — remain a specification of behaviour that the Java implements
+  separately, and wiring them in means generating the Android screen from this module, which is a
+  refactor, not a fix. Not done.
+
 ### 1.9 Storage location contradicts the UI
 
 `transferDir()` (4988) is `getExternalFilesDir(DIRECTORY_DOWNLOADS)/AEM Transfer`, i.e.
@@ -404,6 +412,9 @@ phones, so "fixed" means "the code and its guards exist and the reasoning is wri
 | §1.4 | relative paths in the LAN manifest | `tests/lan-link.test.mjs` (mirror of the Java rule) | untested |
 | §1.5 | `NsdManager` advertise + discover | source guard | untested |
 | §1.6 | code expiry + attempt limit | source guard | untested |
+| §1.7 | the failure hint is chosen from the failure | `scripts/verify-build.mjs` | untested |
+| §1.9 | verified file is also copied to the public `Download/AEM Transfer/`; one constant names it | source guard | untested |
+| §7 | free-space preflight before consent, and a 64 MiB re-check mid-write | source guard | untested |
 | §2.1 | reliability doc scoped honestly | `node --test tests/transfer-parity.test.mjs` | n/a |
 | §4 | `Number.isSafeInteger` on the chunk offset, empty files accepted | `tests/peer.test.mjs` (real TLS loopback) | n/a |
 
@@ -414,10 +425,21 @@ content hash in the manifest, which changes the wire format again and buys littl
 peer-to-peer transfer between two consenting phones; the transfer itself is still whole-file
 verified, so this can only ever reuse a correct file or skip an identical-length replacement.
 
-Not done, deliberately: **§1.7** (the hint text was reworded), **§1.8** dead exports, **§1.9**
-received files still land in app-private `Android/data/com.aem.store/files/Download/AEM Transfer`
-while the UI says "Downloads", and **§7** has no free-space preflight. Those need a storage-design
-decision, not a patch, and changing the destination changes where a user finds their files.
+Not done, deliberately: **§1.8**'s dead exports. `lanReadiness`, `routeOrder` and
+`lanFallbackNote` remain a written specification that the Java implements separately; wiring them
+in means generating the Android screen from `src/domain/lanLink.ts`, which is a refactor rather
+than a fix. `lanJoinCode` now says in its own doc comment that the Android screen does not call
+it, so the next reader is not misled by a green test.
+
+On **§1.9**: the copy into the public Download folder is best effort, and the reason is a real
+one. The authoritative file stays in app-private storage because that is the path that needs no
+storage permission on any supported Android version, and moving the write itself would mean
+either a MediaStore dependency in the middle of the verified write or a permission prompt before
+a transfer the receiver may decline. So the copy happens after verification, failure to copy is
+logged as `publish_copy_failed` and never fails the transfer, and the history row says "Saved
+inside AEM only" when the copy did not happen. That last part matters: a row that claims
+`Downloads/AEM Transfer` while the file is in app-private storage is the bug, not the storage
+location.
 
 ### Original order, kept for provenance
 

@@ -347,10 +347,22 @@ final class LanTransfer {
                 }
             }
             long left = entry.size - entry.offset;
+            long sinceSpaceCheck = 0L;
             while (left > 0L) {
                 int read = in.read(buffer, 0, (int) Math.min(buffer.length, left));
                 if (read < 0) throw new IOException("The sender stopped early.");
                 out.write(buffer, 0, read);
+                // A preflight can only see the disk as it was when the offer arrived. Something
+                // else can fill the phone mid-transfer, and an ENOSPC deep inside a write is the
+                // one failure a person cannot act on. Checked every 64 MiB, which is cheap next
+                // to the write itself, and only when the write path is already the bottleneck.
+                sinceSpaceCheck += read;
+                if (sinceSpaceCheck >= 64L * 1024L * 1024L) {
+                    sinceSpaceCheck = 0L;
+                    if (directory.getUsableSpace() > 0L && directory.getUsableSpace() < FREE_SPACE_MARGIN) {
+                        throw new IOException("This phone ran out of space while saving the file. Free some space and send it again.");
+                    }
+                }
                 digest.update(buffer, 0, read);
                 left -= read;
                 written += read;
@@ -524,6 +536,42 @@ final class LanTransfer {
         return MessageDigest.isEqual(
                 shown.trim().toUpperCase(java.util.Locale.US).getBytes(java.nio.charset.StandardCharsets.UTF_8),
                 offered.trim().toUpperCase(java.util.Locale.US).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Refuse an inbound transfer that cannot possibly fit, before a byte is written.
+     *
+     * Without this a 50 GiB request is accepted on a phone with 3 GiB free: the user confirms,
+     * waits, and fails at 97%. The margin is deliberate slack for the `.resume` partial, the
+     * published copy that lands beside it on Android 10+, and the rest of the system using the
+     * disk while the transfer runs.
+     */
+    static final long FREE_SPACE_MARGIN = 128L * 1024L * 1024L;
+
+    /** "" when the transfer fits, otherwise the sentence to show the sender-inviting person. */
+    static String spaceProblem(File directory, long bytes) {
+        if (directory == null) return "";
+        try {
+            long free = directory.getUsableSpace();
+            // A filesystem that cannot report its free space returns 0. Treat that as unknown
+            // rather than as a full disk, or the check refuses everything on such a device.
+            if (free <= 0L) return "";
+            if (bytes + FREE_SPACE_MARGIN <= free) return "";
+            return "This transfer needs " + human(bytes) + " but only " + human(free)
+                    + " is free on this phone. Free some space and ask the other phone to send again.";
+        } catch (Exception unreadable) {
+            return "";
+        }
+    }
+
+    /** Rounded, readable size for a failure sentence. */
+    static String human(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        String[] units = {"KB", "MB", "GB", "TB"};
+        double value = bytes / 1024.0;
+        int unit = 0;
+        while (value >= 1024.0 && unit < units.length - 1) { value /= 1024.0; unit++; }
+        return String.format(java.util.Locale.US, "%.1f %s", value, units[unit]);
     }
 
     static byte[] buffer() { return new byte[256 * 1024]; }

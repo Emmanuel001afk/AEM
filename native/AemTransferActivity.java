@@ -140,6 +140,15 @@ public class AemTransferActivity extends Activity {
     private static final String HISTORY_PREFS = "aem_transfer_history";
     private static final String HISTORY_KEY = "items";
     private static final String TRANSFER_FOLDER = "AEM Transfer";
+    /**
+     * What every surface says about where a received file lives. Received files are written
+     * inside the app's own storage (`Android/data/com.aem.store/files/Download/AEM Transfer/`),
+     * which is what a transfer needs to work without asking for storage permission on every
+     * Android version. That path is not what a person means by "Downloads", so a verified file
+     * is also copied, best effort, into the public `Download/AEM Transfer/` folder, and the
+     * wording is derived from one constant instead of forty string literals.
+     */
+    private static final String SAVED_WHERE = "Downloads/AEM Transfer";
     private static final String ACTION_INSTALL_STATUS = "com.aem.store.AEM_TRANSFER_INSTALL";
     /** Key the notification actions use to reach this screen's transfer owner. */
     private static final String OWNER_KEY = "aem.transfer.activity";
@@ -2264,7 +2273,7 @@ public class AemTransferActivity extends Activity {
         card.addView(title, titleParams);
         card.addView(body(receiving
                 ? "Keep AEM open or leave it running in the background. A sender can now find this phone over Wi-Fi Direct."
-                : "This phone becomes discoverable on Wi-Fi Direct, with no network needed. Files land in Downloads/AEM Transfer."));
+                : "This phone becomes discoverable on Wi-Fi Direct, with no network needed. Files land in " + SAVED_WHERE + "."));
 
         TextView stateRow = text("", 12f, secondary());
         stateRow.setPadding(0, dp(12), 0, dp(4));
@@ -2884,7 +2893,7 @@ public class AemTransferActivity extends Activity {
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(MATCH, WRAP);
         titleParams.setMargins(0, dp(6), 0, dp(4));
         head.addView(title, titleParams);
-        head.addView(body("Downloads/AEM Transfer · no server copy exists."));
+        head.addView(body(SAVED_WHERE + " · no server copy exists."));
         TextView refresh = link("Refresh list");
         refresh.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) { render(); }
@@ -4693,6 +4702,19 @@ public class AemTransferActivity extends Activity {
                             "On this Wi-Fi from " + label);
                 }
             });
+            // Refuse a transfer that cannot fit before anybody confirms it. Failing here is
+            // a sentence; failing at 97% is a wasted wait.
+            final String space = LanTransfer.spaceProblem(transferDir(), total[0]);
+            if (!space.isEmpty()) {
+                try { out.writeInt(0); out.flush(); } catch (Exception ignored) { }
+                logTiming("lan_transfer_no_space", "needed=" + total[0]);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        showBanner("Not enough space", space, TONE_DANGER, 9000);
+                    }
+                });
+                return;
+            }
             boolean accepted = confirmIncoming(label, entries.size(), total[0], incoming.host, transferId);
             if (!accepted) {
                 try { out.writeInt(0); out.flush(); } catch (Exception ignored) { }
@@ -4750,8 +4772,12 @@ public class AemTransferActivity extends Activity {
                         showTransferBanner("Receiving from " + label, savedName + " · " + percent + "%", (int) percent, percent < 100L);
                     }
                 });
-                recordHistory("RECEIVED", saved.getName(), saved.length(), "Saved to Downloads/AEM Transfer");
-                logTiming("lan_item_saved", "index=" + itemIndex + " bytes=" + saved.length());
+                final String published = publishToDownloads(saved);
+                recordHistory("RECEIVED", saved.getName(), saved.length(),
+                        published == null ? "Saved inside AEM only (" + SAVED_WHERE + " was unavailable)"
+                                : "Saved to " + SAVED_WHERE);
+                logTiming("lan_item_saved", "index=" + itemIndex + " bytes=" + saved.length()
+                        + " published=" + (published != null));
             }
             // Tell the sender the whole batch verified and was renamed. Without this the
             // sender reported success as soon as it had written its last byte, before the
@@ -4761,7 +4787,7 @@ public class AemTransferActivity extends Activity {
             logTiming("lan_transfer_complete", "items=" + entries.size() + " total_bytes=" + total[0]);
             runOnUiThread(new Runnable() {
                 @Override public void run() {
-                    showBanner("Received on this Wi-Fi", entries.size() + (entries.size() == 1 ? " item saved" : " items saved") + " to Downloads/AEM Transfer.", TONE_SUCCESS, 7000);
+                    showBanner("Received on this Wi-Fi", entries.size() + (entries.size() == 1 ? " item saved" : " items saved") + " to " + SAVED_WHERE + ".", TONE_SUCCESS, 7000);
                     render();
                 }
             });
@@ -4918,7 +4944,7 @@ public class AemTransferActivity extends Activity {
                         } else if (sendAborted) {
                             showBanner("Transfer cancelled", "Nothing else was sent.", TONE_ACCENT, 5000);
                         } else {
-                            showBanner("Local Wi-Fi transfer failed", result + " " + lanFailureHint(), TONE_DANGER, 0,
+                            showBanner("Local Wi-Fi transfer failed", result + " " + lanFailureHint(result), TONE_DANGER, 0,
                                     "Use Wi-Fi Direct", new Runnable() {
                                         @Override public void run() { transferRoute = "direct"; nearby = false; startSendFlow(); }
                                     });
@@ -4938,7 +4964,25 @@ public class AemTransferActivity extends Activity {
         return total;
     }
 
-    private String lanFailureHint() {
+    /**
+     * The next thing to check, chosen from what actually failed. The old version appended "both
+     * phones must be on the same Wi-Fi" to every failure, so a checksum mismatch and a declined
+     * transfer both read as network problems and sent the person to the wrong screen.
+     */
+    private String lanFailureHint(String failure) {
+        String text = failure == null ? "" : failure.toLowerCase(java.util.Locale.US);
+        if (text.contains("checksum") || text.contains("did not match")) {
+            return "The bytes that arrived did not match what was sent, so nothing was saved as verified. Try again; if it keeps happening, the file may be changing on the sending phone.";
+        }
+        if (text.contains("declined") || text.contains("not accepting") || text.contains("not receiving")) {
+            return "The other phone did not accept this transfer. Ask whoever is holding it to keep Receive on and accept the prompt.";
+        }
+        if (text.contains("space")) {
+            return "There is not enough room on the receiving phone. Free some space there and send again.";
+        }
+        if (text.contains("code")) {
+            return "The five-character code changed or did not match. Read the code on the receiving phone again.";
+        }
         return "Check that the receiving phone still has Receive on, that both phones are on the same Wi-Fi network, and that its five-character code has not changed.";
     }
 
@@ -5359,6 +5403,83 @@ public class AemTransferActivity extends Activity {
         File fallback = new File(getFilesDir(), TRANSFER_FOLDER);
         if (!fallback.exists()) fallback.mkdirs();
         return fallback;
+    }
+
+    /**
+     * Copy a verified file into the public Download folder so a file manager, a gallery or any
+     * other app can find it, and so the folder named on screen (SAVED_WHERE) is the truth rather
+     * than a nickname for app-private storage. Best effort by design: the authoritative copy is
+     * the one AEM just verified, and a refused copy must not fail a transfer that succeeded.
+     *
+     * Paths:
+     *   Android 10+ (API 29+): MediaStore, no permission required.
+     *   Android 8-9 (API 26-28): a direct write to the public Download folder, which those
+     *   versions allow with WRITE_EXTERNAL_STORAGE. Without the permission this is skipped.
+     *
+     * Returns where it landed, or null when it could not be published.
+     */
+    private String publishToDownloads(File source) {
+        if (source == null || !source.isFile()) return null;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                android.content.ContentValues values = new android.content.ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, source.getName());
+                values.put(MediaStore.MediaColumns.MIME_TYPE, guessMime(source.getName()));
+                values.put(MediaStore.MediaColumns.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS + "/" + TRANSFER_FOLDER);
+                values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                Uri target = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (target == null) return null;
+                try (InputStream input = new java.io.FileInputStream(source);
+                     java.io.OutputStream output = getContentResolver().openOutputStream(target)) {
+                    if (output == null) throw new IOException("No stream for the published copy.");
+                    byte[] buffer = new byte[256 * 1024];
+                    int read;
+                    while ((read = input.read(buffer)) > 0) output.write(buffer, 0, read);
+                }
+                values.clear();
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                getContentResolver().update(target, values, null, null);
+                return "Downloads/" + TRANSFER_FOLDER + "/" + source.getName();
+            }
+            if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) {
+                return null;
+            }
+            File folder = new File(Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS), TRANSFER_FOLDER);
+            if (!folder.exists() && !folder.mkdirs()) return null;
+            File destination = new File(folder, source.getName());
+            try (InputStream input = new java.io.FileInputStream(source);
+                 java.io.OutputStream output = new java.io.FileOutputStream(destination)) {
+                byte[] buffer = new byte[256 * 1024];
+                int read;
+                while ((read = input.read(buffer)) > 0) output.write(buffer, 0, read);
+            }
+            return "Downloads/" + TRANSFER_FOLDER + "/" + destination.getName();
+        } catch (Exception refused) {
+            // Reported as a log line, never as a failed transfer: the file is already saved.
+            logTiming("publish_copy_failed", "exception=" + refused.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    /** Best-effort MIME type for the published copy; the extension is what actually decides. */
+    private String guessMime(String name) {
+        String lower = name == null ? "" : name.toLowerCase(java.util.Locale.US);
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".mkv")) return "video/x-matroska";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".m4a")) return "audio/mp4";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
+        if (lower.endsWith(".zip")) return "application/zip";
+        if (lower.endsWith(".txt")) return "text/plain";
+        return "application/octet-stream";
     }
 
     private File resumeDir() {
@@ -5982,6 +6103,19 @@ public class AemTransferActivity extends Activity {
 
             final String localId = id;
             stage = "approval";
+            // Same preflight as the LAN path: a replay is already on disk, so only a fresh
+            // transfer needs the room.
+            final String space = replay ? "" : LanTransfer.spaceProblem(transferDir(), total);
+            if (!space.isEmpty()) {
+                try { out.writeInt(0); out.flush(); } catch (Exception ignored) { }
+                logTiming("receiver_no_space", "needed=" + total);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        showBanner("Not enough space", space, TONE_DANGER, 9000);
+                    }
+                });
+                return;
+            }
             boolean accepted = replay || confirmIncoming(senderLabel, count, total, host, localId);
             if (!accepted) {
                 try { out.writeInt(0); out.flush(); } catch (Exception ignored) { }
@@ -6098,8 +6232,11 @@ public class AemTransferActivity extends Activity {
                         throw new IOException("Cannot create " + baseName(header.path) + ".");
                     }
                     resumeFile(id, index, "done").createNewFile();
+                    // An empty file still has to be findable; the publish copy is what makes
+                    // "saved to Downloads/AEM Transfer" true for it too.
+                    publishToDownloads(emptyTarget);
                     recordHistory("RECEIVED", emptyTarget.getName(), 0L, "Verified");
-                    if (index < receiveIds.size()) updateActivity(receiveIds.get(index), AemActivityStore.EVENT_COMPLETED, 0L, 0L, AemActivityStore.STAGE_SAVING, "Saved to Downloads/AEM Transfer");
+                    if (index < receiveIds.size()) updateActivity(receiveIds.get(index), AemActivityStore.EVENT_COMPLETED, 0L, 0L, AemActivityStore.STAGE_SAVING, "Saved to " + SAVED_WHERE);
                     continue;
                 }
                 // Mirrors the sender above: `>=` keeps zero-byte files on the manifest
@@ -6178,10 +6315,13 @@ public class AemTransferActivity extends Activity {
                 }
                 File done = resumeFile(id, index, "done");
                 if (!done.createNewFile() && !done.exists()) throw new IOException("Cannot store resume state.");
-                recordHistory("RECEIVED", target.getName(), target.length(), "Verified");
+                // The verified copy is the authority; this adds a copy a file manager can see.
+                final String published = publishToDownloads(target);
+                recordHistory("RECEIVED", target.getName(), target.length(),
+                        published == null ? "Verified" : "Saved to " + SAVED_WHERE);
                 if (index < receiveIds.size() && !activityEndedElsewhere(receiveIds.get(index))) {
                     updateActivity(receiveIds.get(index), AemActivityStore.EVENT_COMPLETED, target.length(), target.length(),
-                            AemActivityStore.STAGE_SAVING, "Saved to Downloads/AEM Transfer");
+                            AemActivityStore.STAGE_SAVING, "Saved to " + SAVED_WHERE);
                 }
                 logTiming("receiver_file_saved", "item_index=" + index + " bytes=" + header.size
                         + " finalize_ms=" + elapsedMillisSince(finalizeStartedAt));

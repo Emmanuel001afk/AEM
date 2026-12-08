@@ -2,6 +2,9 @@ import fs from "fs";
 import path from "path";
 import { execSync } from "child_process";
 
+/** Occurrences of a literal string in a source file. */
+const count = (text, needle) => text.split(needle).length - 1;
+
 console.log("🔍 AEM Store Build Verification");
 console.log("==============================");
 let failed = 0;
@@ -143,6 +146,34 @@ check("Android notifications and background downloads are wired", () => {
     throw new Error("the LAN receiver lost its already-delivered sentinel; zero-byte files will be skipped again");
   if (!activity.includes("offsets[index] > item.size"))
     throw new Error("the LAN sender must skip only offsets past the end, not offsets at the end");
+
+  // Received files are written inside app-private storage, so "saved to Downloads/AEM Transfer"
+  // is only true if a copy is actually published where a file manager can see it. One constant
+  // says where, so no surface can drift into a different claim.
+  if (!activity.includes("private static final String SAVED_WHERE"))
+    throw new Error("the received-file location must come from one constant");
+  // Count only real string literals: the constant itself, plus any `"Downloads/AEM Transfer"`
+  // used as a value. Comments are allowed to name the path.
+  const hardCodedPath = (activity.match(/"Downloads\/AEM Transfer"/g) ?? []).length;
+  if (hardCodedPath > 1)
+    throw new Error(`a received-file path is hard-coded again (${hardCodedPath} literals); use SAVED_WHERE`);
+  // The hint appended to a failed transfer must be chosen from the failure, not from a guess:
+  // "both phones on the same Wi-Fi" next to a checksum error sends people to the wrong screen.
+  if (!activity.includes("private String lanFailureHint(String failure)"))
+    throw new Error("the LAN failure hint must depend on what failed");
+  if (!activity.includes('text.contains("checksum")'))
+    throw new Error("a checksum failure must not be described as a network problem");
+
+  // A 50 GiB offer on a phone with 3 GiB free has to be refused before anyone confirms it.
+  for (const guard of ["LanTransfer.spaceProblem(", "FREE_SPACE_MARGIN", "ran out of space while saving"])
+    if (!activity.includes(guard) && !lanTransfer.includes(guard))
+      throw new Error(`the receive paths lost their free-space preflight: ${guard}`);
+  if (!activity.includes("MediaStore.Downloads.EXTERNAL_CONTENT_URI"))
+    throw new Error("received files must be published to the public Download folder on Android 10+");
+  if (count(activity, "publishToDownloads(") < 4)
+    throw new Error("every receive path must publish its verified file");
+  if (!fs.readFileSync("native/patch_android_manifest.py", "utf8").includes("WRITE_EXTERNAL_STORAGE"))
+    throw new Error("Android 8-9 needs WRITE_EXTERNAL_STORAGE to publish a received file");
   // The two protocols legitimately differ: protocol 6 creates a zero-byte file from the
   // manifest and must not receive a body for it, while the LAN path has no such branch and
   // needs the sentinel. Assert both shapes, so "unifying" them breaks a test rather than a
