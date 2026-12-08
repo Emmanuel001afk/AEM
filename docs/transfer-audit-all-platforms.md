@@ -358,6 +358,14 @@ root `settings.gradle.kts` includes `:app`), but it is **not the shipping app**:
 `gradlew assembleRelease` inside it. The root Gradle build cannot even run here (no `gradlew`, no
 `gradle/` wrapper committed).
 
+**Addressed, in the honest direction.** The module still builds — nothing that ships depended on it
+being gone — but it no longer promises a transfer it cannot perform. The Transfer tab now opens
+`AemTransferActivity` by class name and says what that screen does; `connectAndSend` and
+`startReceiving` no longer report "Connecting…" or "Ready to receive on Wi-Fi Direct", because
+neither opens a socket, and that wording is exactly how a person ends up waiting for a transfer
+that cannot start. Deleting the module outright was the other option; leaving a working link to the
+real screen is worth more than a smaller diff.
+
 Risk: anyone who builds the repo the obvious way (`./gradlew assembleDefault…` in an IDE, or "open
 the Gradle project") gets a Store whose Transfer tab scans and says *"Ready to receive on Wi-Fi
 Direct"* and then never sends or receives a byte — with none of the safety properties the docs
@@ -415,6 +423,7 @@ phones, so "fixed" means "the code and its guards exist and the reasoning is wri
 | §1.7 | the failure hint is chosen from the failure | `scripts/verify-build.mjs` | untested |
 | §1.9 | verified file is also copied to the public `Download/AEM Transfer/`; one constant names it | source guard | untested |
 | §7 | free-space preflight before consent, and a 64 MiB re-check mid-write | source guard | untested |
+| §6 | `app/`'s Transfer tab stops pretending to transfer and opens the real screen | source guard | n/a (not shipped) |
 | §2.1 | reliability doc scoped honestly | `node --test tests/transfer-parity.test.mjs` | n/a |
 | §4 | `Number.isSafeInteger` on the chunk offset, empty files accepted | `tests/peer.test.mjs` (real TLS loopback) | n/a |
 

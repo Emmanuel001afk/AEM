@@ -157,6 +157,17 @@ check("Android notifications and background downloads are wired", () => {
   const hardCodedPath = (activity.match(/"Downloads\/AEM Transfer"/g) ?? []).length;
   if (hardCodedPath > 1)
     throw new Error(`a received-file path is hard-coded again (${hardCodedPath} literals); use SAVED_WHERE`);
+  // app/ is not the shipping app and its manager moves no bytes. Its Transfer tab must point at
+  // the screen that works rather than offering buttons that scan and then do nothing.
+  const legacySupport = fs.readFileSync("app/src/main/java/com/aem/store/AemStoreSupport.kt", "utf8");
+  const legacyMain = fs.readFileSync("app/src/main/java/com/aem/store/MainActivity.kt", "utf8");
+  if (!legacyMain.includes("openAemTransfer"))
+    throw new Error("the legacy Transfer tab must open the real AEM Transfer screen");
+  if (legacySupport.includes("Connecting to "))
+    throw new Error("the legacy transfer manager must not claim to connect when it opens no socket");
+  if (!legacySupport.includes("AemTransferActivity"))
+    throw new Error("the legacy transfer manager must name the implementation that actually transfers");
+
   // The hint appended to a failed transfer must be chosen from the failure, not from a guess:
   // "both phones on the same Wi-Fi" next to a checksum error sends people to the wrong screen.
   if (!activity.includes("private String lanFailureHint(String failure)"))
