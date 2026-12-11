@@ -143,7 +143,7 @@ export interface EmulatorBridge {
 
 export interface PhoneBridge {
   devices(): Promise<{serial:string;state:string;model:string}[]>;
-  status(): Promise<{running:boolean;serial:string|null;error:string|null;scrcpyAvailable:boolean;progress:{phase:string;completed:number;total:number;message:string}}>;
+  status(): Promise<{running:boolean;serial:string|null;error:string|null;bridgeAvailable:boolean;adbAvailable:boolean;progress:{phase:string;completed:number;total:number;message:string}}>;
   configure(): Promise<unknown>;
   apps(serial:string): Promise<string[]>;
   start(serial:string,pkg?:string): Promise<unknown>;

@@ -5,7 +5,7 @@ import { ipcMain, dialog, shell, app, BrowserWindow } from "electron";
 import path from "path";
 import { buildNativeSource, stageWindowsArtifact, validateWindowsArtifact, validateRecipe, type WindowsArtifact } from "./native-delivery";
 import fs from "fs";
-import { phoneManager, configurePhoneTools } from "./phone-runtime";
+import { phoneManager, configurePhoneAdb, startPhoneBridge } from "./phone-runtime";
 import { isAllowedExternal, isTrustedRenderer, newerStableVersion } from "./security";
 import { EmulatorManager } from "./emulator/manager";
 
@@ -211,15 +211,15 @@ export function registerIpc(mainWindow: BrowserWindow) {
   handle("phone:status", () => phoneManager().status());
   handle("phone:apps", (_e, serial: string) => phoneManager().listApps(serial));
   handle("phone:configure", async () => {
-    const consent = await dialog.showMessageBox(mainWindow,{type:"warning",buttons:["Cancel","Choose trusted tools"],defaultId:0,cancelId:0,message:"Choose a trusted local scrcpy installation",detail:"AEM will execute scrcpy and adb from this directory. Obtain them from the official Genymobile/scrcpy project and verify their release checksums. Do not select tools received from an unknown sender."});
+    const consent = await dialog.showMessageBox(mainWindow,{type:"question",buttons:["Cancel","Choose ADB path"],defaultId:0,cancelId:0,message:"Configure the ADB used by the AEM screen bridge",detail:"AEM uses Android Debug Bridge (ADB) from Android platform-tools to connect to your authorized phone. The screen bridge and file transfer are AEM-owned and do not require any external screen-mirroring download. Choose a platform-tools directory only if AEM cannot find the SDK platform-tools automatically."});
     if(consent.response!==1)return null;
-    const pick=await dialog.showOpenDialog(mainWindow,{title:"Select scrcpy directory containing scrcpy and adb",properties:["openDirectory"]});
-    return pick.canceled?null:configurePhoneTools(pick.filePaths[0]);
+    const pick=await dialog.showOpenDialog(mainWindow,{title:"Select platform-tools directory containing adb",properties:["openDirectory"]});
+    return pick.canceled?null:configurePhoneAdb(pick.filePaths[0]);
   });
   handle("phone:start",async (_e,serial:string,pkg?:string)=>{
-    const consent=await dialog.showMessageBox(mainWindow,{type:"question",buttons:["Cancel","Start phone display"],defaultId:0,cancelId:0,message:"Display and control your authorized phone?",detail:"The application runs on the phone. Its screen and input are shared with this PC through scrcpy. Protected content may be black. Unlock the phone and approve Android's debugging authorization. Stop the session or unplug to disconnect."});
-    if(consent.response!==1)throw new Error("Phone display cancelled");
-    return phoneManager().start(serial,pkg);
+    const consent=await dialog.showMessageBox(mainWindow,{type:"question",buttons:["Cancel","Start phone bridge"],defaultId:0,cancelId:0,message:"Display and control your authorized phone through the AEM screen bridge?",detail:"The application runs on the phone. AEM opens its own screen bridge window and uses Android Debug Bridge (ADB) to show frames and send input. No external screen-mirroring download or setup is required. Protected/DRM content may appear black. Unlock the phone and keep USB debugging authorized. Close the bridge window or click Stop to disconnect."});
+    if(consent.response!==1)throw new Error("Phone bridge cancelled");
+    return startPhoneBridge(serial,pkg);
   });
   handle("phone:stop",()=>phoneManager().stop());
   handle("phone:send",async (_e,serial:string)=>{

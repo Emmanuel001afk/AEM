@@ -302,7 +302,7 @@ Preservation boundaries: com.aem.store, existing icon assets, Android signing se
 1. Repair release publishing, signature/PE verification, Windows installation smoke automation, identity/version linkage and Electron security; preserve Android catalog publisher.
 2. Add pure tested host-budget policy integrated with actual diagnostics/AVD creation and startup; fail closed on unknown acceleration; add low-resource analysis without performance claims.
 3. Harden archive inspection and split compatibility, add runtime tests with malicious inputs. Never interpret APK bytes as portable Windows source code.
-4. Add authorized phone execution coordination using locally installed open-source scrcpy and ADB; keep phone execution separate from emulator and OEM desktop mode. Add explicit method availability/manual selection.
+4. Add authorized phone execution coordination using an AEM-owned ADB screen bridge (no external scrcpy download/setup); keep phone execution separate from emulator and OEM desktop mode. Add explicit method availability/manual selection.
 5. Develop remaining encrypted LAN channel with Android NSD, native source adaptation recipes, independent ecosystem authorization and real-device regressions. Track incomplete pieces explicitly instead of marking interfaces done.
 
 ## Acceptance status
@@ -316,7 +316,7 @@ This ledger is not a completion certificate. See the final verification section 
 - Repaired NSIS custom syntax, executable resource editing and electron-builder 26 configuration. Fixed a smoke-test false negative: NSIS default DisplayName includes the version. Converted mislabelled PNG `apk.ico` to real six-size ICO using the existing artwork. `icon.ico` is valid; the unused macOS `icon.icns` remains a mislabelled PNG and macOS delivery is not validated.
 - Added shared release version stamping, Android signing/package verification, PE/signature-header checks, complete three-file checksums, gated main-only GitHub publication and draft download validation. No release has been published or PR merged in this session.
 - Replaced fixed emulator allocations with measured host/free RAM/CPU/disk and actual acceleration diagnostics. Added safe package extraction, API/ABI/signer preflight and SDK/process improvements; no universal APK compatibility claims.
-- Added Android-authorized ADB file copies both directions, SHA-256 verification, base/split export and separately consented scrcpy phone-powered display. Fake-ADB orchestration tests are labelled test doubles, not physical-device evidence.
+- Added Android-authorized ADB file copies both directions, SHA-256 verification, base/split export and a separately consented AEM-owned screen bridge for phone-powered display (ADB screencap/input, no external scrcpy download). Fake-ADB orchestration tests are labelled test doubles, not physical-device evidence.
 - Added independent Windows catalog-version selection, manual/recommended execution methods, trusted native source build and consented native EXE delivery. Added actual Windows registry-version discovery and update/downgrade comparison; never count opening an installer as installed success.
 - Added AEM-side partner identity/capability contracts. **These remain contracts only**, not live authenticated integrations.
 
@@ -358,6 +358,13 @@ At this intermediate point, 40 local unit/integration-double tests and renderer/
 - Android physical install/update/permissions/settings, physical Wi-Fi Direct, both physical transfer directions, interruption recovery, phone-powered display, OEM desktop, DRM-restricted apps, cross-version Android updates and Dell Latitude 3190 4GB usability: **not verified**. No attached devices or Windows laptop available locally. CI runtime checks cover narrower cases only.
 - Main release publication and permanent latest download page: code is gated, but publication not executed; draft PR #10 remains unmerged.
 - Dependency audit: 6 moderate development/build-time issues; production audit has no advisories. Avoid a forced incompatible builder downgrade.
+
+### Update — 2026-12-11 (AEM-owned screen bridge)
+
+- Replaced the scrcpy download/setup requirement with an AEM-owned screen bridge. The desktop phone view now opens an AEM Electron window that renders ADB `screencap` frames and sends ADB `input` events (tap/swipe/key/text) — no external mirroring binary, no scrcpy directory selection, no third-party download link.
+- `phone:configure` was repurposed to optional ADB path configuration (platform-tools directory). Backward compat: existing `phone-tools.json` `adb` values are preserved; legacy `scrcpy` values are ignored.
+- Status/contract field `scrcpyAvailable` was replaced by `bridgeAvailable`/`adbAvailable`; delivery reasoning now points to ADB/platform-tools rather than scrcpy.
+- Honest limitation: the bridge is ADB frame polling (not a native low-latency video stream). Frame rate and input latency depend on device/USB. DRM/protected content may appear black. No physical-device verification was performed in this session.
 
 
 Run [43585276138](https://github.com/Emmanuel001afk/AEM/actions/runs/43585276138), head `c6ad941`: Windows native registry/current/update/downgrade/uninstall checks and Windows 0.2.12 → 0.2.13 upgrade passed; signed APK/API29 smoke passed. Overall run failed before the new managed emulator test: `android-actions/setup-android@v3` failed (log download blocked; precise setup cause unknown). Replaced the redundant setup action with the runner's existing SDK manager and explicit setup-failure annotations. No managed-AVD success is claimed from this run.

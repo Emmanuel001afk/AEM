@@ -44,7 +44,7 @@ export default function ExecutionPicker({application,onEmulator,onNativeStatusCh
     const available=(value(2)||[]).filter((d:any)=>d.state==='device');setPhones(available);
     const phone=available.find((d:any)=>d.serial===serial)||available[0];setSerial(phone?.serial||'');
     let phoneApps:string[]=[];if(phone)phoneApps=await desktop.phone.apps(phone.serial).catch(()=>[]);
-    const c={hasAndroidPackage:!!android,emulatorRunning:value(0)?.state==='running',emulatorCanRun:!!value(1)?.summary.canRun,nativeArtifactVerified:!!native&&desktop.platform==='win32',phoneAuthorized:!!phone,phoneHasApp:!!pkg&&phoneApps.includes(pkg),phoneDisplayAvailable:!!value(3)?.scrcpyAvailable};
+    const c={hasAndroidPackage:!!android,emulatorRunning:value(0)?.state==='running',emulatorCanRun:!!value(1)?.summary.canRun,nativeArtifactVerified:!!native&&desktop.platform==='win32',phoneAuthorized:!!phone,phoneHasApp:!!pkg&&phoneApps.includes(pkg),phoneDisplayAvailable:!!value(3)?.bridgeAvailable};
     setContext(c);setMethod(m=>executionMethods(c).options.some(o=>o.method===m&&o.available)?m:executionMethods(c).recommended);setBusy(false);setMessage('Compatibility is a preflight assessment, not a guarantee that protected or hardware-dependent applications will run.');
   };
   useEffect(()=>{setNativeStatus(null);setNativeError('');setMethod(null);setPhones([]);setSerial('');setContext({hasAndroidPackage:!!android,emulatorRunning:false,emulatorCanRun:false,nativeArtifactVerified:!!native&&desktop.platform==='win32',phoneAuthorized:false,phoneHasApp:false,phoneDisplayAvailable:false});void checkNative();},[application.id?.project,application.latest?.id,application.windowsLatest?.id,checkNative]);
