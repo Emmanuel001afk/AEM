@@ -91,7 +91,7 @@ If boot exceeds 3 minutes, diagnostics suggest fixes (enable WHPX, add RAM, clos
 
 ### Limitations
 
-- Emulator window is a separate QEMU window, not embedded inside AEM Store (embedding via `qemu -display none` + scrcpy/webrtc would be future work).
+- Emulator window is a separate QEMU window, not embedded inside AEM Store (embedding via `qemu -display none` + an AEM-owned frame bridge/webrtc would be future work).
 - Audio/video codec: software decode only; 4K video may stutter.
 - DRM: Widevine L1 not supported (L3 works for testing non-DRM flows).
 - Background: emulator pauses when host sleeps; no keep-alive needed.

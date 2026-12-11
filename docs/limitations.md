@@ -23,7 +23,7 @@ This document is the source of truth for what the emulator **cannot** do, so QA 
 | Gap | Impact | Plan |
 |---|---|---|
 | No EV code signing | SmartScreen warning on first install | Will add after first stable; for now user clicks “More info” |
-| Emulator window is separate (not embedded) | Two windows (Store + Emulator) | Future: embed via WebView or scrcpy streaming |
+| Emulator window is separate (not embedded) | Two windows (Store + Emulator) | Future: embed via WebView or an AEM-owned frame bridge |
 | No silent auto-update | User must download new installer | Will add `electron-updater` with differential downloads |
 | No offline SDK bundle | First SDK download needs internet (~1.1 GB) | Future offline installer option |
 | Single AVD at a time | Only one emulator concurrently | Multi-AVD is not a priority; can be added via `-ports` |
@@ -32,7 +32,7 @@ This document is the source of truth for what the emulator **cannot** do, so QA 
 
 - Catalog is provider-backed (GitHub → Supabase). No manual APK upload in Store UI; use GitHub release + ingestion.
 - Signing identity remains deterministic security boundary (AI never decides safety). Store refuses install if signing cert mismatches.
-- Android Wi-Fi Direct is retained. Desktop now has authorized ADB push/pull with hashing and app/split export, plus scrcpy coordination. Native AEM LAN pairing, discovery, resume and physical transfer verification remain incomplete.
+- Android Wi-Fi Direct is retained. Desktop now has authorized ADB push/pull with hashing and app/split export, plus an AEM-owned ADB screen bridge (no external scrcpy download). Native AEM LAN pairing, discovery, resume and physical transfer verification remain incomplete.
 
 ## When to Use Physical Device Instead
 

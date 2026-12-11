@@ -56,7 +56,7 @@ The desktop retains the full web store: **Home, Apps, Devices, Emulator, Updates
 - **Apps** — full catalog with search and category filters. Each card shows **INSTALL / UPDATE / OPEN** and an **EMULATOR** shortcut on desktop.
 - **Emulator** — manages the local Android environment (see `docs/emulator/README.md`).
 - **Updates** — apps with newer catalog releases vs. locally installed versions (scanned via Android PackageManager on device, emulator apps are managed separately in the Emulator view; desktop Updates is not yet a unified native/emulator inventory).
-- **Devices** — authorized physical-phone scrcpy display, SHA-256-verified ADB push/pull and base/split export; native adapted source builds.
+- **Devices** — AEM-owned phone screen bridge (ADB screencap/input, no external mirroring download), SHA-256-verified ADB push/pull and base/split export; native adapted source builds.
 - **Transfer** — two local-only desktop channels: **AEM PC ↔ AEM PC** (`aem-peer/1`: invitation pairing, confirmation code on both PCs, pinned certificates, per-chunk + whole-file SHA-256, resume; see `docs/pc-transfer.md`) and the **browser companion** (`aem-lan/1`: any phone/tablet/computer browser; see `docs/lan-transfer.md`). Phone-to-phone Wi-Fi Direct stays in the Android app and authorized USB/ADB transfer stays in **Devices**. Received files land in `Downloads/AEM Transfer` and are never installed or executed by Transfer.
 - **Settings** — appearance, notifications, downloads, storage, security, and a **Desktop & emulator** section.
 

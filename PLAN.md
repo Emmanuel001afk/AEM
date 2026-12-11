@@ -78,7 +78,7 @@ Limitations of this sandbox: no Windows, no Android SDK/Gradle, no virtualizatio
 4.3 Typecheck + verify.
 
 ## Stage 5 — Phone-powered desktop execution (investigation + framework)
-5.1 Documented investigation: native desktop modes (Samsung DeX etc.) not controllable by AEM; AEM-managed alternative via ADB + screen mirroring (scrcpy-like) over the phone's adb connection.
+5.1 Documented investigation: native desktop modes (Samsung DeX etc.) not controllable by AEM; AEM-managed alternative via an AEM-owned ADB screen bridge (screencap/input over the phone's adb connection, no external scrcpy download).
 5.2 IPC/contract scaffolding for phone session (discover phone via adb, mirror, control), gated behind authorization.
 5.3 Typecheck + verify.
 

@@ -327,7 +327,7 @@ the table, and the table is more complete than the LAN path.
   `sha256sum`-verified on the phone before `mv` into place, `pull` verifies **both** the local and
   the remote hash and refuses on mismatch, `exportPackage` re-reads `pm path` to detect an app that
   changed mid-export, one operation at a time (`busy`), tool paths restricted to a user-chosen
-  verified scrcpy directory, `.part` cleanup on every exit path.
+  user-configured/SDK-resolved ADB path, `.part` cleanup on every exit path.
 - **LOW —** `progress` is a single phase counter (`completed/total` per component), so a large
   single-file push shows no percentage — the code says so deliberately ("not a fabricated byte
   rate"), but a 3 GB push then looks frozen.

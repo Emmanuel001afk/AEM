@@ -58,3 +58,15 @@ test('authorized ADB double: exported collection includes base and all accessibl
   const exported=await manager.exportPackage('phone123','com.example.app');assert.equal(exported.components,2);assert.equal(manager.status().progress.completed,2);
   const staging=path.join(root,'extracted');fs.mkdirSync(staging);const files=await extractPackage(exported.path,staging);assert.deepEqual(files.map(f=>fs.readFileSync(f,'utf8')),['base bytes','split bytes']);
 });
+
+test('status reports bridge availability from ADB path (no scrcpy dependency)',{skip:process.platform==='win32'},async t=>{
+  const {manager}=fixture(t);
+  const status=manager.status();
+  assert.equal(status.bridgeAvailable, true);
+  assert.equal(status.adbAvailable, true);
+  assert.equal(status.running, false);
+  assert.equal('scrcpyAvailable' in status, false);
+  const missing=new PhoneManager('/no/such/adb', path.join(os.tmpdir(),'aem-nope'));
+  assert.equal(missing.status().bridgeAvailable, false);
+  assert.equal(missing.status().adbAvailable, false);
+});
